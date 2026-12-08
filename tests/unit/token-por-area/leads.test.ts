@@ -263,7 +263,7 @@ const ATTACHMENTS: Linha[] = [
   { id: "b5555555-5555-4555-8555-bbbbbbbbbbbb", organization_id: ORG_B, lead_id: LEAD_B, field_key: "contrato", file_name: "s.pdf", storage_path: `${ORG_B}/leads/${LEAD_B}/contrato/b5555555-5555-4555-8555-bbbbbbbbbbbb.pdf`, file_size: 1234, mime_type: "application/pdf", created_at: "2026-11-01T10:00:00.000Z" },
 ];
 const PROPOSALS: Linha[] = [
-  { id: PROPOSTA_A, lead_id: LEAD_A, campo: "nome", valor_proposto: "Novo Nome", status: "pending", expires_at: "2026-12-01T10:00:00.000Z", attachment_id: null, organization_id: ORG_A, decided_at: null, decided_by_user_id: null, motivo_recusa: null, valor_anterior: "Nome Antigo" },
+  { id: PROPOSTA_A, lead_id: LEAD_A, campo: "nome", valor_proposto: "Novo Nome", status: "pending", expires_at: new Date(Date.now() + 86_400_000).toISOString(), attachment_id: null, organization_id: ORG_A, decided_at: null, decided_by_user_id: null, motivo_recusa: null, valor_anterior: "Nome Antigo" },
 ];
 const LINKS: Linha[] = [
   { id: LINK_A, organization_id: ORG_A, lead_id: LEAD_A, target_id: CONTATO_A, target_kind: "contact", link_kind: "related", metadata: {}, created_at: "2026-11-01T10:00:00.000Z" },
