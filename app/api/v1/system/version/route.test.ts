@@ -187,6 +187,31 @@ function post() {
 }
 
 describe("GET /api/v1/system/version", () => {
+  it.each([OWNER, MEMBRO])("entrega a revisão da imagem para $email sem confirmação do host", async (user) => {
+    vi.mocked(loadAuthUser).mockResolvedValue(user as never);
+    versionRow.current_version = "";
+    vi.stubEnv("APP_VERSION", "b7715c8");
+
+    const { GET } = await import("../version/route");
+    const res = await GET(get());
+    expect(res.status).toBe(200);
+    const { data } = await res.json();
+    expect(data).toMatchObject({
+      current_version: "",
+      app_version: "b7715c8",
+      is_owner: user.is_platform_admin,
+    });
+  });
+
+  it("ignora o valor padrão da imagem de desenvolvimento", async () => {
+    vi.mocked(loadAuthUser).mockResolvedValue(MEMBRO as never);
+    vi.stubEnv("APP_VERSION", "dev");
+
+    const { GET } = await import("../version/route");
+    const { data } = await (await GET(get())).json();
+    expect(data).toMatchObject({ current_version: "1.0.0", app_version: null });
+  });
+
   it("exige sessão", async () => {
     vi.mocked(loadAuthUser).mockResolvedValue(null as never);
     const { GET } = await import("../version/route");

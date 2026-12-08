@@ -98,7 +98,8 @@ export async function GET(_req: NextRequest): Promise<Response> {
   const rollbackSuperado =
     identity.status === "legacy" &&
     rollbackFoiSuperado(version?.updated_at, run?.finished_at, current, run);
-  const falhaDesmentidaPeloApp = rollbackDesmentidoPeloApp(run, process.env.APP_VERSION, identity);
+  const appVersion = process.env.APP_VERSION?.trim();
+  const falhaDesmentidaPeloApp = rollbackDesmentidoPeloApp(run, appVersion, identity);
   const falhaSuperada =
     (run?.status === "failed_rolled_back" || run?.status === "failed") &&
     (rollbackSuperado || falhaDesmentidaPeloApp);
@@ -134,8 +135,14 @@ export async function GET(_req: NextRequest): Promise<Response> {
       ? run.from_version
       : current;
 
+  // Identifica a imagem deste app sem inferir o estado dos demais serviços.
+  const installed = {
+    current_version: running,
+    app_version: appVersion && !/^(dev|local|smoke)$/i.test(appVersion) ? appVersion : null,
+    identity,
+  };
   if (!user.is_platform_admin) {
-    return ok({ current_version: running, is_owner: false, identity });
+    return ok({ ...installed, is_owner: false });
   }
 
   const latest = version?.latest_version ?? "";
@@ -202,8 +209,7 @@ export async function GET(_req: NextRequest): Promise<Response> {
   const smtpConfigurado = !(await semSmtpNaInstalacao());
 
   return ok({
-    current_version: running,
-    identity,
+    ...installed,
     runtime_services: observation.success ? observation.data.services : null,
     official_latest_version: officialLatest,
     // #4955 — a release EXISTE (o host viu a tag publicada) e o host ainda não

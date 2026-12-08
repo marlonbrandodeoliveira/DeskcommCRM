@@ -64,6 +64,10 @@ const DIR = join(process.cwd(), ".github/workflows");
  * que desliga um job de entrega fica visível em code review.
  */
 const GATILHO_ESPERADO: Record<string, { condicao: string | null; efeito: string }> = {
+  "sync-deskcomm-upstream.yml::synchronize": {
+    condicao: "github.repository == 'marlonbrandodeoliveira/DeskcommCRM' && github.ref_name == 'main'",
+    efeito: "Limita a sincronização de releases oficiais à branch principal deste fork.",
+  },
   // --- a cadeia que leva o conserto até a VPS ---------------------------------
   "release.yml::abrir-pr-de-release": {
     condicao: "github.event_name == 'workflow_dispatch'",

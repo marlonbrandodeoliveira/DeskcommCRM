@@ -7,6 +7,8 @@ import type { RodadaDoBanco } from "@/lib/system/update-run";
 
 export interface SystemVersion {
   current_version: string;
+  /** Versão ou revisão gravada na imagem do app. */
+  app_version?: string | null;
   identity?: RuntimeIdentity;
   runtime_services?: RuntimeConfirmation["services"] | null;
   manual_reconciliation_required?: boolean;
