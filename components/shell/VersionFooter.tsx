@@ -24,7 +24,7 @@ export function VersionFooter({
   const { data } = useSystemVersion();
   if (!data) return null;
 
-  const label = data.current_version.replace(/^v/i, "");
+  const label = (data.app_version || data.current_version).replace(/^v(?=\d)/i, "");
   const personalizada = data.identity?.customized === true;
   const titulo = label
     ? `${t("Versão")} ${label}${personalizada ? ` · ${t("Personalizada")}` : ""}`
@@ -37,11 +37,11 @@ export function VersionFooter({
 
   const instalada = (
     <p
-      className={cn("px-3 py-1 text-[11px] text-muted-foreground", collapsed && "px-0 text-center")}
+      className={cn("px-3 py-1 text-[11px] text-muted-foreground", collapsed && "break-all px-0 text-center")}
       title={titulo}
     >
-      {collapsed && label ? label.split(".").slice(0, 2).join(".") : titulo}
-      {data.identity && data.identity.status !== "confirmed" && (
+      {collapsed && label ? label : titulo}
+      {!data.app_version && data.identity && data.identity.status !== "confirmed" && (
         <span className="block text-[10px]">{t("Execução não confirmada")}</span>
       )}
     </p>
