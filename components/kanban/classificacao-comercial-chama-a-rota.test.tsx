@@ -27,6 +27,7 @@ import { LeadDossier } from "./LeadDossier";
 vi.mock("@/hooks/i18n/useT", () => ({ useT: () => (chave: string) => chave }));
 vi.mock("@/hooks/i18n/useLocaleDeData", () => ({ useTagDeIdioma: () => "pt-BR" }));
 vi.mock("@/hooks/auth/AuthProvider", () => ({
+  useModulosLigados: () => [],
   useUser: () => ({ id: "u1", is_platform_admin: false, support: false }),
   useActiveOrg: () => ({ role: "agent" }),
   usePermission: () => true,
@@ -49,6 +50,9 @@ vi.mock("@/hooks/leads/useContatosRelacionados", () => ({
   useContatosRelacionados: () => ({ data: { data: [] }, isLoading: false, isError: false }),
 }));
 vi.mock("./ContatoDoNegocio", () => ({ ContatoDoNegocio: () => <div data-peca="contato" /> }));
+vi.mock("@/components/inbox/AnotacoesDoCliente", () => ({
+  AnotacoesDoCliente: () => <div data-peca="anotacoes" />,
+}));
 // A main trouxe o bloco de vendas para a ficha; ele chama `useQuery`, que este
 // teste não monta (o dublê de react-query só tem `useQueryClient`). O que se
 // mede aqui é a classificação comercial, então o bloco de vendas é dublado como

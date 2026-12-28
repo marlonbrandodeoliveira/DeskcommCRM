@@ -79,6 +79,17 @@ interface Excecao {
  * linhas da OUTRA organização, não uma leitura como superusuário.
  */
 const PROVA_PROPRIA: readonly Excecao[] = [
+  { tabela: "indicacao_repasses", razao: "tests/invariants/indicacao-repasse-idempotente.test.ts (migration 9802, #6464) — histórico do repasse da comissão: RLS ligada sem policy, anon e authenticated sem privilégio (permission denied), com o grant de leitura reintroduzido o JWT authenticated ainda lê zero linhas; service_role grava e lê; a chave única parcial (organization_id, competencia, moeda) where estornado_em is null recusa duplicata com 23505 e mantém o valor antigo, outra moeda no mesmo mês é livre, o estorno preserva a linha original e libera novo lançamento, e o repasse sobrevive à exclusão da empresa indicadora e do usuário que marcou." },
+  ...["org_memory_entries", "org_memory_pointers", "org_memory_versions", "flywheel_distiller_proposals"].map((tabela) => ({
+    tabela,
+    razao:
+      "tests/invariants/memoria-da-ia-lida-pela-gestao.test.ts (migration 9803): duas organizações, manager e " +
+      "admin leem a própria e zero da outra; agent e viewer leem zero. Fora de TABLES porque o usuário " +
+      "semeado lá é `agent`, e o controle positivo destas tabelas pede `manager`.",
+  })),
+  { tabela: "efeitos_da_entrada", razao: "tests/invariants/webhook-meta-retoma-entrada-interrompida.test.ts (migration 9731, #6301) — marca interna do servidor: anon e authenticated sem privilégio nenhum; com o grant de leitura reintroduzido, o JWT authenticated lê zero linhas (RLS sem policy); service_role conserva o acesso." },
+  { tabela: "calendar_appointment_outlook", razao: "tests/invariants/agenda-microsoft-publicacao.test.ts (migration 9631) — duas organizações por JWT authenticated, cada membro lê só o vínculo da própria (sem filtro de organização na consulta) e quem não tem vínculo lê zero; insert/update/delete recusados (42501), a escrita é do servidor; FK composta recusa conexão de outra organização." },
+  { tabela: "google_ads_purchase_destinations", razao: "tests/invariants/google-destinos-venda.test.ts — configuração exclusiva do servidor: anon/authenticated sem leitura ou escrita; duas organizações com a mesma conta externa permanecem invisíveis sob JWT authenticated mesmo se um GRANT de leitura for reintroduzido (RLS sem policy); service_role conserva o acesso." },
   { tabela: "google_ads_reporting_accounts", razao: "tests/invariants/contas-de-relatorio-do-google-ads.test.ts — o servidor lê as contas das duas organizações. Em ambas as direções, o administrador autenticado identifica a própria organização por JWT e recebe 42501 ao ler as credenciais tanto dela quanto da vizinha." },
   { tabela: "relatorios_operacao_diarios", razao: "tests/invariants/relatorios-operacao-diarios-isolamento.test.ts (migration 9400, #4722) — dois tenants reais por JWT: manager e admin leem só os relatórios da própria organização (controle positivo) e ZERO do vizinho; agent e viewer da MESMA organização leem zero (a policy exige manager); authenticated só tem SELECT e anon nada — o delete do gestor vizinho é recusado e a escrita é do servidor; unicidade (organization_id, dia) e CHECK de gerado_por com prova." },
   { tabela: "tabela_de_valores_importacoes", razao: "tests/invariants/tabela-de-valores-negociacao.test.ts (migration 9386, #4612) — livro exclusivo do servidor: RLS ligada e NENHUMA policy; membro da própria organização com JWT authenticated recebe permission denied (com controle positivo da mesma sessão lendo tabelas_de_valores); escrita direta de authenticated recusada nas três tabelas da tabela de valores." },
@@ -565,7 +576,6 @@ const DEBITO_CONHECIDO: readonly Excecao[] = [
   "disclosure_template_pointers",
   "disclosure_template_versions",
   "event_log",
-  "flywheel_distiller_proposals",
   "flywheel_judge_verdicts",
   "idempotency_keys",
   "incidents",
@@ -582,7 +592,6 @@ const DEBITO_CONHECIDO: readonly Excecao[] = [
   "metrics",
   "nuvemshop_products",
   "orders",
-  "org_memory_pointers",
   "outbound_copies",
   "pacing_ledger",
   "playbook_pointers",

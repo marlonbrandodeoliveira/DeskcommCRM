@@ -25,9 +25,13 @@
  *    moeda conta como venda, fica fora da soma e é dita (`excluidos.outra_moeda`).
  *  - TICKET MÉDIO = valor vendido ÷ vendas COM valor. Venda sem valor não puxa a
  *    média para baixo; é contada à parte (`vendas_sem_valor`). Sem base, `null`.
- *  - CONVERSÃO = negócios ganhos ÷ (ganhos + perdidos) FECHADOS na janela — é
- *    a taxa de ganho dos NEGÓCIOS, não das vendas (uma recompra não é um negócio
- *    novo ganho). Sem nenhum fechado, `null` — nunca 0%.
+ *  - TAXA DE FECHAMENTO (campo `conversao`, nome mantido para as integrações; não é a
+ *    conversão do funil) = negócios ganhos ÷ (ganhos + perdidos) FECHADOS na janela —
+ *    conta NEGÓCIOS, não vendas (uma recompra não é um negócio
+ *    novo ganho). Sem nenhum fechado, `null` — nunca 0%. Negócio levado para
+ *    outro funil fecha como `lost` na origem, mas não foi perdido (a mesma regra
+ *    de `lib/metrics/perdas.ts`): fica fora, e conta no funil de destino quando
+ *    fechar lá.
  *  - SÉRIE = um ponto por DIA; acima de `DIAS_DA_SERIE_DIARIA` dias, por MÊS.
  *    Dia sem venda é ponto zero, não buraco.
  *  - TAGS de uma venda = as dela + as do negócio, normalizadas: uma venda sem
@@ -37,6 +41,7 @@
  *    rankings e a lista desta tela saem da MESMA lista de vendas — nunca de
  *    réguas diferentes.
  */
+import { MOTIVO_DA_TRANSFERENCIA } from "@/lib/leads/motivo-da-perda";
 import { normalizarTagDoRelatorio, passaNoFiltro, type FiltroDoRelatorio } from "./comercial";
 import { dataNoFuso, proximoDia, type JanelaDoRelatorio } from "./janela";
 
@@ -60,6 +65,8 @@ export interface NegocioDoPainel {
   title?: string | null;
   /** O responsável pelo negócio — o vendedor de um card ganho sem venda registrada. */
   owner_user_id?: string | null;
+  /** O motivo da perda: é ele que separa a perda da troca de funil. */
+  lost_reason?: string | null;
 }
 
 /** Uma venda REGISTRADA (`vendas_registradas`), como o painel a lê. */
@@ -193,6 +200,8 @@ export function montarPainelDeVendas(entrada: {
   negocios: readonly NegocioDoPainel[];
   janela: JanelaDoRelatorio;
   moedaDaOrganizacao: string;
+  /** O painel de origem exporta uma linha por dia, mesmo em janelas longas. */
+  granularidadeDaSerie?: GranularidadeDoPainel;
   /** Funil e tag JÁ normalizada (`normalizarTagDoRelatorio`). Ausente = sem recorte. */
   filtro?: FiltroDoRelatorio;
   /** Vendas registradas com `data` dentro da janela. */
@@ -206,8 +215,8 @@ export function montarPainelDeVendas(entrada: {
   const filtro: FiltroDoRelatorio = entrada.filtro ?? { pipeline_id: null, tag: null };
   const moeda = entrada.moedaDaOrganizacao.trim().toUpperCase();
   const comRegistro = entrada.negociosComVendaRegistrada ?? new Set<string>();
-  const granularidade: GranularidadeDoPainel =
-    diasDaJanela(janela.de, janela.ate) > DIAS_DA_SERIE_DIARIA ? "mes" : "dia";
+  const granularidade = entrada.granularidadeDaSerie ??
+    (diasDaJanela(janela.de, janela.ate) > DIAS_DA_SERIE_DIARIA ? "mes" : "dia");
 
   const inicio = Date.parse(janela.from);
   const fim = Date.parse(janela.to);
@@ -223,12 +232,10 @@ export function montarPainelDeVendas(entrada: {
 
   // ── 1. As vendas do período, das duas origens ─────────────────────────────
   const todas: VendaDoPeriodo[] = [];
-  let outraMoeda = 0;
   for (const v of entrada.vendasRegistradas ?? []) {
     if (v.data < janela.de || v.data > janela.ate) continue;
     const negocio = v.lead_id ? entrada.negociosDasVendas?.get(v.lead_id) : undefined;
     const centavos = centavosNaMoeda(v.valor_cents, v.currency);
-    if (centavos === null) outraMoeda++;
     todas.push({
       id: v.id,
       origem: "registrada",
@@ -249,7 +256,6 @@ export function montarPainelDeVendas(entrada: {
     // O negócio que tem venda registrada conta pelas vendas, não pelo ganho.
     if (n.id && comRegistro.has(n.id)) continue;
     const centavos = centavosNaMoeda(n.value_cents, n.currency);
-    if (centavos === null) outraMoeda++;
     todas.push({
       id: n.id ?? `ganho-${todas.length}`,
       origem: "ganho",
@@ -283,14 +289,17 @@ export function montarPainelDeVendas(entrada: {
   let vendido = 0;
   let comValor = 0;
   let semValor = 0;
+  let outraMoeda = 0;
   for (const v of vendas) {
     const ponto = serie[indice.get(granularidade === "dia" ? v.dia : v.dia.slice(0, 7)) ?? -1];
     if (ponto) ponto.vendas++;
-    if (v.centavos !== null && v.centavos > 0) {
+    if (v.centavos === null) {
+      outraMoeda++;
+    } else if (v.centavos > 0) {
       comValor++;
       vendido += v.centavos;
       if (ponto) ponto.centavos += v.centavos;
-    } else if (v.centavos !== null) {
+    } else {
       semValor++;
     }
   }
@@ -302,7 +311,7 @@ export function montarPainelDeVendas(entrada: {
     if (naJanela(n.closed_at) === null) continue;
     if (!passaNoFiltro({ pipeline_id: n.pipeline_id ?? null, tags: n.tags ?? null }, filtro)) continue;
     if (n.status === "won") ganhos++;
-    else if (n.status === "lost") perdidos++;
+    else if (n.status === "lost" && n.lost_reason?.trim() !== MOTIVO_DA_TRANSFERENCIA) perdidos++;
   }
 
   // ── 6. Rankings e a lista ────────────────────────────────────────────────

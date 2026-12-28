@@ -13,6 +13,8 @@
  *     "A fila" é exatamente isso no vocabulário do Inbox
  *     (`lib/inbox/comando-da-conversa.ts`: "o automático saiu e nenhuma pessoa
  *     assumiu");
+ *   • setor → `definirSetorDaConversa` (`lib/atendimento/setor-da-conversa.ts`),
+ *     a porta única de `sector_id`, seguida da passagem para a fila acima;
  *   • pessoa → `fn_conversation_assign` com `reason='transfer'`, a MESMA RPC da
  *     rota `/conversations/[id]/transfer`. Ela já confere que o destino é
  *     membro ativo da organização e já silencia o bot (`bot_silenced_until =
@@ -28,8 +30,12 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { triggerHandoff } from "@/lib/ai/handoff/orchestrator";
+import { definirSetorDaConversa } from "@/lib/atendimento/setor-da-conversa";
+import { patchDaConversa } from "@/lib/conversations/patch-da-conversa";
+import { logger } from "@/lib/logger";
 import { classificarMidiaComLegenda } from "@/lib/messaging/media/midia-com-legenda";
 import type { MensagemDoMenu, PortasDoMenu } from "./atender";
+import { CHAVE_NO_METADATA, type EstadoDescartado } from "./decisao";
 
 /** A autoria do que o menu escreve: uma regra do produto, não a IA nem gente. */
 const ATOR_DO_MENU = { type: "webhook_source", id: "menu-de-atendimento" } as const;
@@ -79,23 +85,34 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
       return (mensagem as unknown as { status?: string | null } | null)?.status !== "failed";
     },
 
-    async liberaPosse({ metadata }) {
-      // Só o dono da posse chega aqui (o perdedor nunca envia, logo nunca
-      // libera), então a escrita não precisa de condição: ela devolve a
-      // conversa ao `metadata` de antes, sem a chave do menu.
+    async liberaPosse() {
+      // O envio pode demorar. Retire só a chave do menu, sem desfazer o que
+      // outros gravaram nesse intervalo. A remoção continua sem condição.
+      let motivo: string;
+      let detail: string | undefined;
       try {
-        const { error } = await admin
-          .from("conversations")
-          .update({ metadata })
-          .eq("organization_id", entrada.organizationId)
-          .eq("id", entrada.conversationId);
-        return !error;
-      } catch {
-        return false;
+        const resultado = await patchDaConversa(admin, {
+          organizationId: entrada.organizationId,
+          conversationId: entrada.conversationId,
+          remover: [CHAVE_NO_METADATA],
+        });
+        if (resultado.ok) return true;
+        motivo = resultado.motivo;
+        if (resultado.motivo === "falha") detail = resultado.mensagem.slice(0, 160);
+      } catch (erro) {
+        motivo = "excecao";
+        detail = (erro instanceof Error ? erro.message : String(erro)).slice(0, 160);
       }
+      logger.warn("[menu-de-atendimento] posse não liberada após falha no envio", {
+        organization_id: entrada.organizationId,
+        conversation_id: entrada.conversationId,
+        motivo,
+        ...(detail !== undefined && { detail }),
+      });
+      return false;
     },
 
-    async tomaPosse({ metadata }) {
+    async tomaPosse({ metadata, estadoDescartado, limite, carimboDescartado }) {
       // ── A TRAVA DA CORRIDA (#5137), e por que ela mora AQUI ──────────────
       //
       // Um UPDATE com o filtro no próprio jsonb: o PostgREST traduz o
@@ -108,22 +125,55 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
       // ele o PostgREST devolve `data: null` nos dois desfechos e não haveria
       // como saber se ESTE chamador ganhou a posse. Uma linha = ganhou.
       //
+      // ── A CHAVE MORTA (#5327) ────────────────────────────────────────────
+      //
+      // "Chave ausente" era a única condição, e ela não é a mesma coisa que
+      // "sem estado": `lerEstadoDoMenu` também devolve `null` para a chave
+      // torta e para a chave vencida — e com a chave PRESENTE o `.is(...)`
+      // nunca casava, então a posse devolvia `menu_em_disputa` em toda mensagem
+      // e o menu nunca saía. As duas condições abaixo são as duas formas de
+      // morte que `estadoDescartadoDoMenu` nomeia, na mesma ordem da leitura:
+      // sem carimbo legível (o banco vê `->> atualizado_em IS NULL`) e carimbo
+      // anterior ao corte da validade. Cada uma é avaliada pelo BANCO, na mesma
+      // instrução da gravação — a corrida da #5137 continua desempatada: quem
+      // grava primeiro deixa um carimbo fresco, que não casa mais nenhuma das
+      // duas (nem a ausência, nem o vencimento).
+      //
       // Não é RPC nem migration de propósito: o estado mora em
-      // `conversations.metadata`, e a condição sobre uma chave ausente de jsonb
-      // é exatamente o que o filtro do PostgREST sabe fazer. Uma função SQL a
-      // mais seria um segundo caminho para a mesma linha.
-      try {
-        const { data, error } = await admin
+      // `conversations.metadata`, e as três condições são o que o filtro do
+      // PostgREST sabe fazer. Uma função SQL a mais seria um segundo caminho
+      // para a mesma linha — e um caminho que o dublê da ingestão não executa.
+      // `de_outro_atendimento` é o estado VIVO do atendimento que já foi fechado:
+      // casa pelo carimbo exato que a leitura viu, então quem grava primeiro
+      // muda o carimbo e o segundo não casa.
+      type CondicaoDaPosse = "ausente" | EstadoDescartado;
+
+      const condicoes: CondicaoDaPosse[] = ["ausente", ...(estadoDescartado ? [estadoDescartado] : [])];
+
+      const tentar = (condicao: CondicaoDaPosse) => {
+        const base = admin
           .from("conversations")
           .update({ metadata })
           .eq("organization_id", entrada.organizationId)
-          .eq("id", entrada.conversationId)
-          .is("metadata->menu_de_atendimento", null)
-          .select("id");
-        if (error) return { ok: false, motivo: "erro_de_escrita" };
-        return Array.isArray(data) && data.length > 0
-          ? { ok: true }
-          : { ok: false, motivo: "menu_em_disputa" };
+          .eq("id", entrada.conversationId);
+        return (
+          condicao === "ausente"
+            ? base.is("metadata->menu_de_atendimento", null)
+            : condicao === "sem_carimbo"
+              ? base.is("metadata->menu_de_atendimento->>atualizado_em", null)
+              : condicao === "vencido"
+                ? base.lt("metadata->menu_de_atendimento->>atualizado_em", limite)
+                : base.eq("metadata->menu_de_atendimento->>atualizado_em", carimboDescartado ?? "")
+        ).select("id");
+      };
+
+      try {
+        for (const condicao of condicoes) {
+          const { data, error } = await tentar(condicao);
+          if (error) return { ok: false, motivo: "erro_de_escrita" };
+          if (Array.isArray(data) && data.length > 0) return { ok: true };
+        }
+        return { ok: false, motivo: "menu_em_disputa" };
       } catch {
         return { ok: false, motivo: "erro_de_escrita" };
       }
@@ -152,7 +202,7 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
       return (mensagem as unknown as { status?: string | null } | null)?.status !== "failed";
     },
 
-    async passaParaFila({ chave }) {
+    async passaParaFila({ chave, silencioHerdado }) {
       const resultado = await triggerHandoff({
         organizationId: entrada.organizationId,
         conversationId: entrada.conversationId,
@@ -162,8 +212,27 @@ export function portasDoMenu(admin: SupabaseClient, entrada: MensagemDoMenu): Po
         // diria "motor B" e nada mais.
         origem: "runtime_nativo",
         metadata: { menu_de_atendimento: true, chave },
+        // O silêncio herdado NÃO sai do banco: a checagem da passagem o ignora
+        // se ele ainda for o mesmo, e a passagem o regrava `infinity`.
+        ...(silencioHerdado !== undefined ? { silencioHerdadoDoMenu: silencioHerdado } : {}),
       });
       return { ok: resultado.triggered, motivo: resultado.reason };
+    },
+
+    async defineSetor({ sectorId, chave }) {
+      const resultado = await definirSetorDaConversa({
+        db: admin,
+        organizationId: entrada.organizationId,
+        conversationId: entrada.conversationId,
+        sectorId,
+        origem: "automacao",
+        // Quem escolheu foi o CLIENTE, agora: o setor que uma pessoa marcou num
+        // atendimento anterior não pode vencer a escolha que ele acabou de fazer.
+        sobrescreverSetorManual: true,
+        ator: { tipo: "automacao", id: ATOR_DO_MENU.id },
+        requestId: chave,
+      });
+      return resultado.ok ? { ok: true } : { ok: false, motivo: resultado.motivo };
     },
 
     async passaParaPessoa({ userId, chave }) {

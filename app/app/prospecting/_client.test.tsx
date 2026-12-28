@@ -761,6 +761,47 @@ describe("o aviso do agente (issue #4118)", () => {
 });
 
 /**
+ * O AVISO DO INÍCIO NÃO PROMETE O QUE NÃO VAI ACONTECER (#4830, saída 2).
+ *
+ * Com o número dividido, a campanha pode iniciar PAUSADA esperando a janela
+ * dela. O servidor devolve o motivo do cartão; o aviso é esse motivo, e não
+ * "a primeira abordagem será preparada após um minuto".
+ */
+describe("o aviso do início com o número dividido (#4830)", () => {
+  const PROMESSA = "Campanha iniciada. A primeira abordagem será preparada após um minuto.";
+  const MOTIVO = "Fora do horário da campanha. Ela volta sozinha na próxima abertura.";
+
+  it("campanha que entra esperando a janela: o aviso é o motivo, sem a promessa", async () => {
+    api.post.mockResolvedValueOnce({
+      data: { started: true, aguardando_janela: true, motivo: MOTIVO },
+    });
+    openPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Iniciar abordagens com IA/ }));
+    expect(await screen.findByText(MOTIVO)).toBeVisible();
+    expect(screen.queryByText(PROMESSA)).toBeNull();
+  });
+
+  it("número ocupado quando a janela abre: o aviso é esse motivo", async () => {
+    const OCUPADO =
+      "O horário da campanha abriu, mas o número está com outra campanha em andamento. Ela retoma sozinha quando o número ficar livre.";
+    api.post.mockResolvedValueOnce({
+      data: { started: true, aguardando_janela: true, motivo: OCUPADO },
+    });
+    openPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Iniciar abordagens com IA/ }));
+    expect(await screen.findByText(OCUPADO)).toBeVisible();
+    expect(screen.queryByText(PROMESSA)).toBeNull();
+  });
+
+  it("controle: sem espera, o aviso de sempre", async () => {
+    api.post.mockResolvedValueOnce({ data: { started: true } });
+    openPage();
+    fireEvent.click(await screen.findByRole("button", { name: /Iniciar abordagens com IA/ }));
+    expect(await screen.findByText(PROMESSA)).toBeVisible();
+  });
+});
+
+/**
  * A VOZ É DA ORGANIZAÇÃO, NÃO DA CAMPANHA (issue #4360, parte 2).
  *
  * O card existia e era salvo em `organizations.settings.prospeccao`, mas morava
@@ -796,6 +837,51 @@ describe("voz e vocabulário à vista (issue #4360)", () => {
       ),
     );
     expect(await screen.findByText("Personalização salva.")).toBeVisible();
+  });
+});
+
+/**
+ * #5179 — O INTERRUPTOR DA PAUSA DA IA.
+ *
+ * O card vive na configuração da prospecção (a mesma tela da voz e das
+ * campanhas), e o save usa o MESMO PATCH por organização: um endpoint novo faria
+ * a opção divergir da que a ingestão lê. O que este teste trava é o que a tela
+ * pode quebrar sozinha:
+ *
+ *   - o interruptor chega DESLIGADO quando ninguém optou (padrão);
+ *   - salvar manda `nao_pausar_antes_da_primeira_resposta: true`, explícito; e
+ *   - a voz que já estava gravada vai junto, porque a rota grava a fatia
+ *     `prospeccao` inteira — um save daqui não pode apagar a personalização.
+ */
+describe("#5179 — interruptor da pausa da IA antes da primeira resposta", () => {
+  function comPersonalizacao(extra: Record<string, unknown>) {
+    const base = fixture();
+    api.get.mockImplementation(async () => ({
+      data: { ...base, personalizacao: { ...base.personalizacao, ...extra } },
+    }));
+  }
+
+  it("chega desligado por padrão e sobe ligado para o PATCH da organização", async () => {
+    comPersonalizacao({ vendedor_nome: "Marcos" });
+    openPage();
+
+    const interruptor = await screen.findByLabelText("Não pausar a IA antes da primeira resposta do lead");
+    expect(interruptor).not.toBeChecked();
+
+    fireEvent.click(interruptor);
+    fireEvent.click(screen.getByRole("button", { name: "Salvar pausa da IA" }));
+
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith(
+        "/api/v1/settings/prospeccao",
+        expect.objectContaining({
+          nao_pausar_antes_da_primeira_resposta: true,
+          // A voz gravada vai no mesmo corpo: a fatia é substituída por inteiro.
+          vendedor_nome: "Marcos",
+        }),
+      ),
+    );
+    expect(await screen.findByText("Pausa da IA atualizada.")).toBeVisible();
   });
 });
 
@@ -1303,5 +1389,23 @@ describe("R4: 'Suas campanhas' agrupa por nicho (#4956/PR9)", () => {
 
     expect(within(todos[0]!).getByText("Preparar campanha · 5 empresas")).toBeVisible();
     expect(within(todos[0]!).getByText("Preparar campanha · 12 empresas")).toBeVisible();
+  });
+});
+
+describe("A lista de empresas da campanha, paginada", () => {
+  it("mostra 20 por página, com o total da campanha no rodapé", async () => {
+    const muitas = Array.from({ length: 25 }, (_, i) =>
+      candidato(`m${i + 1}`, COMPLETA, empresa(`Empresa número ${i + 1}`, null, null)),
+    );
+    api.get.mockImplementation(async () => ({ data: estado(muitas) }));
+    openPage();
+
+    expect(await screen.findByText("Empresa número 1")).toBeInTheDocument();
+    expect(screen.queryByText("Empresa número 21")).toBeNull();
+    expect(screen.getByTestId("paginacao-resumo")).toHaveTextContent("Mostrando 1–20 de 25");
+
+    fireEvent.click(screen.getByRole("button", { name: "Próxima página" }));
+    expect(screen.getByText("Empresa número 25")).toBeInTheDocument();
+    expect(screen.queryByText("Empresa número 1")).toBeNull();
   });
 });

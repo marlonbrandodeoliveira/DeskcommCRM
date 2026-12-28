@@ -83,6 +83,8 @@ export const PUBLIC_PATHS: RegExp[] = [
   // Ancorados com `$` de propósito — `/^\/api\/v1\/agenda\/google\// deixaria
   // qualquer sub-path futuro nascer público de carona.
   /^\/api\/v1\/agenda\/google\/callback$/,
+  // Mesma volta, da Microsoft: `state` assinado + cookie de vínculo + nonce.
+  /^\/api\/v1\/agenda\/microsoft\/callback$/,
   // OAuth POR CONTATO de servidor MCP externo (migration 9095). Quem chega é o
   // navegador do CLIENTE FINAL — nunca teve sessão nossa. A autoridade é o
   // `state` de `mcp_oauth_pedidos` (256 bits, uso único, prazo do cadastro do
@@ -122,6 +124,16 @@ export const PUBLIC_PATHS: RegExp[] = [
   // `GET` da listagem, não `/api/v1/contacts/[id]` nem `/import`, que ainda
   // não têm suporte a Bearer.
   /^\/api\/v1\/contacts$/,
+  // HOTELARIA (módulo opcional). O webhook da propriedade é chamado pelo PMS do
+  // hotel, que não tem sessão: a organização sai do `path_token` e a entrega é
+  // autenticada por assinatura ou segredo DENTRO da rota
+  // (`app/api/v1/hotelaria/entrada/[token]/route.ts`). O token tem a forma que a
+  // tela gera — nenhum sub-path nasce público de carona.
+  /^\/api\/v1\/hotelaria\/entrada\/[A-Za-z0-9_-]{32,128}$/,
+  // A API de reservas: sessão OU Bearer `dsk_…`, resolvido por
+  // `lib/api/auth-dual.ts` dentro da rota, com a organização vindo da
+  // autenticação e nunca do corpo. Âncora `$`: só a coleção.
+  /^\/api\/v1\/hotelaria\/reservas$/,
   // FOTO DO CONTATO SERVER-TO-SERVER (issue #3420). Mesma dualidade da
   // listagem logo acima: sessão de navegador OU Bearer `dsk_…` com escopo
   // `contacts:read`, resolvido por `lib/api/auth-dual.ts` DENTRO da rota

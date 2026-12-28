@@ -61,7 +61,7 @@ async function resolveContactsAuth(req: NextRequest, requestId: string): Promise
   if (extractBearer(authHeader)) {
     let auth;
     try {
-      auth = await validateBearerToken(authHeader);
+      auth = await validateBearerToken(authHeader, { requestId });
     } catch (err) {
       if (err instanceof McpAuthError) {
         return {
@@ -106,7 +106,7 @@ async function resolveContactsAuth(req: NextRequest, requestId: string): Promise
       ok: true,
       organizationId: auth.organizationId,
       actor: auth.actor,
-      supabase: createAdminClient(),
+      supabase: createAdminClient({ semPessoal: true }),
     };
   }
 
@@ -131,6 +131,7 @@ export async function GET(req: NextRequest): Promise<Response> {
 
   const url = new URL(req.url);
   const qsParsed = contactListQuerySchema.safeParse({
+    ids: url.searchParams.getAll("id"),
     search: url.searchParams.get("search") ?? undefined,
     // `getAll` (#1274): a repetição na URL soe viva pelo `getAll`. Um `get` leria
     // so a primeira e a tela mostraria uma escolha que a lista ignora.

@@ -6,6 +6,7 @@
  * (quando o payload entra na pipeline pós-verificação HMAC).
  */
 import { z } from "zod";
+import { JID_DE_MENCAO, MAXIMO_DE_MENCOES } from "@/lib/grupos/mencao-no-envio";
 import { COMANDOS_DO_BANCO, type ComandoDoBanco } from "@/lib/inbox/comando-da-conversa";
 import {
   MAXIMO_DE_ETIQUETAS_NO_FILTRO,
@@ -14,6 +15,7 @@ import {
 import { telefoneWhatsappSchema } from "@/lib/schemas/contacts";
 import { PISO_DA_BUSCA, buscaValeConsulta } from "@/lib/inbox/termo-de-busca";
 import { NOME_DE_ARQUIVO_MAX } from "@/lib/messaging/media/nome-de-arquivo";
+import { lerTipoDeArquivo } from "@/lib/messaging/media/tipo-canonico";
 
 /**
  * O que a API aceita ESCREVER. Cinco valores, e a ausência de `pending`/`resolved`
@@ -46,6 +48,13 @@ export const conversationStatusFiltroSchema = z.enum([
   "closed",
   "archived",
 ]);
+
+/** O tipo do arquivo: `tipo/subtipo`, com parâmetros. Vazio vale como não declarado. */
+export const mediaMimeSchema = z
+  .string()
+  .refine((mime) => mime.trim() === "" || lerTipoDeArquivo(mime) !== null, {
+    message: "media_mime precisa ter a forma tipo/subtipo, por exemplo image/jpeg",
+  });
 
 export const messageDirectionSchema = z.enum(["inbound", "outbound"]);
 
@@ -101,8 +110,14 @@ const camposDoEnvio = z.object({
    * com extensão, e por fim de uma reserva legível pelo MIME — nunca `file`.
    */
   media_filename: z.string().min(1).max(NOME_DE_ARQUIVO_MAX).optional(),
-  media_mime: z.string().optional(),
+  media_mime: mediaMimeSchema.optional(),
   media_size_bytes: z.number().int().positive().optional(),
+  /**
+   * Vídeo como NOTA DE VÍDEO (o "vídeo bolinha"). Só vale com `type = 'video'`
+   * e só no canal que declara `notaDeVideo`; fora disso o vídeo sai comum
+   * (`tipoDoEnvioNoCanal`). A figurinha não precisa de campo: é `type = 'sticker'`.
+   */
+  como_nota_de_video: z.boolean().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
   /** Só em `type: "template"`. Nome exato aprovado na Meta. */
   template_name: z.string().min(1).max(512).optional(),
@@ -124,6 +139,18 @@ const camposDoEnvio = z.object({
    */
   reply_to_message_id: z.string().uuid().optional(),
   /**
+   * Quem esta mensagem MENCIONA, em conversa de GRUPO (#5879): o JID de cada
+   * participante (`<dígitos>@lid` ou `<dígitos>@c.us`), com o `@<dígitos>`
+   * correspondente já no `body` — ou `@todos` com a lista inteira.
+   *
+   * Opcional e sem default: quem não manda não ganha chave nova no corpo
+   * validado, e o hash da idempotência de quem já integra não muda. Fora de
+   * grupo, ou em mensagem que não é texto, o campo é ignorado — a menção nunca
+   * é motivo de recusa. Quem grava `metadata.mentions` é o servidor, a partir
+   * desta lista: a mesma chave vinda no `metadata` do cliente é descartada.
+   */
+  mentions: z.array(z.string().regex(JID_DE_MENCAO)).max(MAXIMO_DE_MENCOES).optional(),
+  /**
    * Quem DECIDIU este envio, quando quem aperta é um token (#1613).
    *
    * O token é da organização, não de uma pessoa: sem este campo, a conversa
@@ -134,6 +161,22 @@ const camposDoEnvio = z.object({
    * linha do token e o membership, no banco.
    */
   on_behalf_of_user_id: z.string().uuid().optional(),
+  /**
+   * Classificação explícita do disparo pelo token (`operational` = padrão atual;
+   * `institutional` = aviso/lembrete/comunicado sem efeitos colaterais no
+   * atendimento). Sem default para manter intacto o hash legado de idempotência.
+   */
+  dispatch_mode: z.enum(["operational", "institutional"]).optional(),
+  /**
+   * Pula a assinatura do atendente SÓ nesta mensagem (#6541).
+   *
+   * Quando `true`, um envio de origem humana sai exatamente como foi escrito,
+   * sem o prefixo `*Nome*`. É a saída para chave Pix, cupom ou código de
+   * rastreio que precisam chegar inteiros e copiáveis. Opcional e sem default
+   * para não mexer no hash de idempotência de quem já integra. Não vale para
+   * mensagem de IA — lá o campo é ignorado de propósito.
+   */
+  sem_assinatura: z.boolean().optional(),
 });
 
 /**
@@ -218,6 +261,22 @@ export const sendMessagePorTelefoneSchema = camposDoEnvio
      * normaliza nada, para o corpo validado continuar sendo o que chegou.
      */
     phone_number: z.string().min(8).max(32).optional(),
+    /**
+     * ─── DE QUAL NÚMERO A MENSAGEM SAI (#5028) ─────────────────────────────
+     *
+     * Com mais de um número conectado, a porta por telefone mandava pelo
+     * primeiro canal que disca — quem chama não tinha como escolher. Este campo
+     * é o "por ESTE número", e é OPCIONAL por decisão do mantenedor: sem ele
+     * nada muda (nem no caminho `phone_number`, nem no `conversation_id`).
+     *
+     * Aqui é só a forma: uuid, ou ausente. Que a sessão seja DA ORGANIZAÇÃO
+     * resolvida pela autenticação e esteja conectada é pergunta do helper que
+     * abre a conversa (`openSharedContactConversation`, que já consulta
+     * `channel_sessions` com `organization_id`). A recusa nomeada é da rota —
+     * 422 `validation_error` com `campo: "channel_session_id"`, que não
+     * distingue "não existe aqui" de "existe em outra organização".
+     */
+    channel_session_id: z.string().uuid().optional(),
   })
   .refine(conteudoObrigatorio, {
     message:
@@ -304,6 +363,10 @@ export const bulkConversationActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("mark-read"),
+    ids: z.array(z.string().uuid()).min(1),
+  }),
+  z.object({
+    action: z.literal("mark-unread"),
     ids: z.array(z.string().uuid()).min(1),
   }),
   z.object({
@@ -475,6 +538,16 @@ export const listConversationsQuerySchema = z.object({
    */
   exclude_finished: z.boolean().optional(),
   /**
+   * Esconde SÓ as arquivadas (#5619).
+   *
+   * A aba "Todas" é o fluxo vivo: a conversa arquivada tem aba própria
+   * ("Arquivadas") e some daqui. Não é `exclude_finished`, que também esconde
+   * as fechadas — fechada continua em Todas, porque é histórico de atendimento,
+   * não descarte. Filtro próprio para a tela não precisar listar status no
+   * cliente e para o recorte acontecer no BANCO, junto com a paginação.
+   */
+  exclude_archived: z.boolean().optional(),
+  /**
    * Só as conversas encerradas a partir deste instante (`service_closed_at`).
    * A ordem da lista é por última mensagem: sem o recorte no banco, a conversa
    * fechada hoje com mensagem antiga ficaria fora dos 100 do Painel de atendimento.
@@ -594,6 +667,21 @@ export const listConversationsQuerySchema = z.object({
       message: `A busca precisa de pelo menos ${PISO_DA_BUSCA} caracteres.`,
     })
     .optional(),
+  /**
+   * ONDE a busca casa (#6569). Só vale junto com `search`.
+   *
+   *   `contato`  — só as conversas cujo CONTATO casou (nome, nome da agenda,
+   *                telefone principal ou extra), pela `fn_contatos_da_busca`.
+   *   `mensagem` — só as que casaram pelo TEXTO (última mensagem ou corpo de
+   *                qualquer mensagem) e cujo contato NÃO casou: as duas
+   *                respostas não se repetem.
+   *
+   * Ausente = as três de uma vez, numa lista só — o comportamento de antes,
+   * para quem chama a API. A Inbox pede as duas separadas para mostrar o
+   * contato primeiro: misturadas, a conversa em que alguém CITOU o nome vinha
+   * acima da conversa da própria pessoa.
+   */
+  busca_em: z.enum(["contato", "mensagem"]).optional(),
   /**
    * Só as conversas DESTE contato — e o filtro é do BANCO, não da página (#2184).
    *
