@@ -1,5 +1,5 @@
 {
-  "host_api_version": 2,
+  "host_api_version": 3,
   "areas": [
     "contatos",
     "negocios",
@@ -9,7 +9,9 @@
     "agentes_ia",
     "catalogo",
     "configuracao",
-    "analise"
+    "analise",
+    "tarefas",
+    "financeiro"
   ],
   "permissoes": [
     "area.agenda.escrita",
@@ -26,15 +28,20 @@
     "area.contatos.leitura",
     "area.conversas.escrita",
     "area.conversas.leitura",
+    "area.financeiro.escrita",
+    "area.financeiro.leitura",
     "area.funis.escrita",
     "area.funis.leitura",
     "area.negocios.escrita",
-    "area.negocios.leitura"
+    "area.negocios.leitura",
+    "area.tarefas.escrita",
+    "area.tarefas.leitura"
   ],
   "rotas": {
     "agenda": [
       "DELETE /api/v1/agenda/agendamentos",
       "DELETE /api/v1/agenda/excecoes",
+      "DELETE /api/v1/agenda/microsoft/desconectar",
       "DELETE /api/v1/agenda/tipos",
       "GET /api/v1/agenda/agendamentos",
       "GET /api/v1/agenda/agendamentos/[id]",
@@ -44,14 +51,19 @@
       "GET /api/v1/agenda/excecoes",
       "GET /api/v1/agenda/horarios-livres",
       "GET /api/v1/agenda/lista-de-espera",
+      "GET /api/v1/agenda/microsoft/calendarios",
+      "GET /api/v1/agenda/microsoft/callback",
+      "GET /api/v1/agenda/microsoft/connect",
       "GET /api/v1/agenda/painel-do-dia",
       "GET /api/v1/agenda/pessoas",
       "GET /api/v1/agenda/servicos",
+      "GET /api/v1/agenda/servicos/bloqueios",
       "GET /api/v1/agenda/tipos",
       "GET /api/v1/agenda/vinculos",
       "PATCH /api/v1/agenda/agendamentos",
       "PATCH /api/v1/agenda/configuracao",
       "PATCH /api/v1/agenda/lista-de-espera",
+      "PATCH /api/v1/agenda/microsoft/calendarios",
       "PATCH /api/v1/agenda/tipos",
       "POST /api/v1/agenda/agendamentos",
       "POST /api/v1/agenda/agendamentos/[id]/google/resolver",
@@ -90,6 +102,7 @@
       "GET /api/v1/ai/followup-flows",
       "GET /api/v1/ai/followup-flows/[id]",
       "GET /api/v1/ai/followup-flows/[id]/export",
+      "GET /api/v1/ai/followup-flows/midia",
       "GET /api/v1/ai/followup-flows/modelos-aprovados",
       "GET /api/v1/ai/followups/enrollments",
       "GET /api/v1/ai/followups/enrollments/[id]",
@@ -142,9 +155,11 @@
       "POST /api/v1/ai/followup-flows/[id]/duplicate",
       "POST /api/v1/ai/followup-flows/from-model",
       "POST /api/v1/ai/followup-flows/import",
+      "POST /api/v1/ai/followup-flows/midia",
       "POST /api/v1/ai/followups/enrollments/[id]/cancel",
       "POST /api/v1/ai/followups/enrollments/[id]/pause",
       "POST /api/v1/ai/followups/enrollments/[id]/snooze",
+      "POST /api/v1/ai/followups/enrollments/bulk",
       "POST /api/v1/ai/followups/promises/[id]/cancel",
       "POST /api/v1/ai/inbox/resolve-all",
       "POST /api/v1/ai/knowledge/busca",
@@ -175,6 +190,7 @@
       "GET /api/v1/metrics/atrito",
       "GET /api/v1/metrics/attendants",
       "GET /api/v1/metrics/channels",
+      "GET /api/v1/metrics/contatos-novos",
       "GET /api/v1/metrics/funil",
       "GET /api/v1/metrics/lost",
       "GET /api/v1/metrics/metas",
@@ -232,6 +248,7 @@
       "GET /api/v1/team/assignable",
       "PATCH /api/v1/attendants/availability/[id]",
       "PATCH /api/v1/settings/agenda-apresentacao",
+      "PATCH /api/v1/settings/assistente-do-crm",
       "PATCH /api/v1/settings/atendimento",
       "PATCH /api/v1/settings/campanhas",
       "PATCH /api/v1/settings/catalogo",
@@ -249,6 +266,7 @@
     "contatos": [
       "DELETE /api/v1/companies/[id]",
       "DELETE /api/v1/contacts/[id]/always-human",
+      "DELETE /api/v1/contacts/[id]/avatar",
       "DELETE /api/v1/contacts/[id]/personal",
       "DELETE /api/v1/contacts/[id]/phones/[id]",
       "DELETE /api/v1/contacts/[id]/sem-interesse",
@@ -263,6 +281,7 @@
       "GET /api/v1/contacts/[id]/crm-summary",
       "GET /api/v1/contacts/[id]/empresa-da-prospeccao",
       "GET /api/v1/contacts/[id]/hierarquia-do-anuncio",
+      "GET /api/v1/contacts/[id]/para-a-agenda-do-celular",
       "GET /api/v1/contacts/[id]/person",
       "GET /api/v1/contacts/[id]/proposals",
       "GET /api/v1/contacts/[id]/roteiros",
@@ -284,6 +303,7 @@
       "POST /api/v1/companies/[id]/enrich",
       "POST /api/v1/contacts",
       "POST /api/v1/contacts/[id]/always-human",
+      "POST /api/v1/contacts/[id]/avatar",
       "POST /api/v1/contacts/[id]/empresa-da-prospeccao",
       "POST /api/v1/contacts/[id]/personal",
       "POST /api/v1/contacts/[id]/phones",
@@ -295,6 +315,7 @@
       "POST /api/v1/contacts/duplicates/dismiss",
       "POST /api/v1/contacts/import",
       "POST /api/v1/contacts/import/agenda",
+      "POST /api/v1/contacts/para-a-agenda-do-celular",
       "POST /api/v1/tags/vocabulario"
     ],
     "conversas": [
@@ -304,6 +325,7 @@
       "DELETE /api/v1/messages/[id]/hide",
       "GET /api/v1/conversations",
       "GET /api/v1/conversations/[id]",
+      "GET /api/v1/conversations/[id]/group-members",
       "GET /api/v1/conversations/[id]/messages",
       "GET /api/v1/conversations/[id]/notes",
       "GET /api/v1/conversations/[id]/notes/[id]/media",
@@ -311,6 +333,7 @@
       "GET /api/v1/conversations/[id]/passagens",
       "GET /api/v1/conversations/[id]/reply-address",
       "GET /api/v1/conversations/[id]/retention",
+      "GET /api/v1/conversations/[id]/ritmo-de-conversas-novas",
       "GET /api/v1/conversations/[id]/sector",
       "GET /api/v1/conversations/[id]/transfer",
       "GET /api/v1/conversations/counts",
@@ -336,6 +359,7 @@
       "POST /api/v1/messages/[id]/hide",
       "PUT /api/v1/conversations/[id]/sector"
     ],
+    "financeiro": [],
     "funis": [
       "DELETE /api/v1/pipelines/[id]",
       "DELETE /api/v1/pipelines/[id]/stages/[id]",
@@ -385,6 +409,8 @@
       "GET /api/v1/proposals/[id]/assistant/disponibilidade",
       "GET /api/v1/proposals/[id]/documento",
       "GET /api/v1/proposals/[id]/previa",
+      "GET /api/v1/proposals/negocios",
+      "GET /api/v1/proposals/negocios/[id]/responsavel",
       "PATCH /api/v1/leads/[id]",
       "PATCH /api/v1/proposals/[id]",
       "PATCH /api/v1/proposals/[id]/documento",
@@ -392,6 +418,8 @@
       "POST /api/v1/leads",
       "POST /api/v1/leads/[id]/attachments",
       "POST /api/v1/leads/[id]/checklist/[id]",
+      "POST /api/v1/leads/[id]/checklist/aplicar",
+      "POST /api/v1/leads/[id]/checklist/itens",
       "POST /api/v1/leads/[id]/classificacao-comercial",
       "POST /api/v1/leads/[id]/clone",
       "POST /api/v1/leads/[id]/contact",
@@ -411,7 +439,8 @@
       "POST /api/v1/proposals/[id]/decide",
       "POST /api/v1/proposals/[id]/preencher-com-conversa",
       "POST /api/v1/proposals/[id]/revise"
-    ]
+    ],
+    "tarefas": []
   },
   "formatos": {
     "/api/v1/agenda/agendamentos": {
@@ -454,7 +483,7 @@
         {
           "nome": "agendaSettingsWriteSchema",
           "origem": "@/lib/schemas/settings",
-          "hash": "e5b0ab5a9419b500"
+          "hash": "35421081b1da0084"
         }
       ],
       "resposta": []
@@ -544,12 +573,22 @@
       ],
       "resposta": []
     },
+    "/api/v1/agenda/servicos/bloqueios": {
+      "corpo": [
+        {
+          "nome": "recorteSchema",
+          "origem": "local",
+          "hash": "351449c1e3e84f22"
+        }
+      ],
+      "resposta": []
+    },
     "/api/v1/agenda/tipos": {
       "corpo": [
         {
           "nome": "alterarSchema",
           "origem": "@/lib/agenda/tipos-de-agendamento",
-          "hash": "8b29d78104f1e902"
+          "hash": "2fe3d519c3f10e07"
         },
         {
           "nome": "criarComRascunhoSchema",
@@ -659,7 +698,7 @@
         {
           "nome": "testRunSchema",
           "origem": "@/lib/ai/agents/validation",
-          "hash": "41e23329e62f2637"
+          "hash": "0866ce10cc536a4d"
         }
       ],
       "resposta": []
@@ -799,12 +838,22 @@
       ],
       "resposta": []
     },
+    "/api/v1/ai/followups/enrollments/bulk": {
+      "corpo": [
+        {
+          "nome": "inscricaoEmLoteSchema",
+          "origem": "local",
+          "hash": "acbb3d154d122388"
+        }
+      ],
+      "resposta": []
+    },
     "/api/v1/ai/inbox": {
       "corpo": [
         {
           "nome": "querySchema",
           "origem": "local",
-          "hash": "d756cf9ca31cad76"
+          "hash": "271d8cc98e331e68"
         }
       ],
       "resposta": []
@@ -949,7 +998,7 @@
         {
           "nome": "pacingKnobsUpdateSchema",
           "origem": "@/lib/ai/pacing-knobs",
-          "hash": "6527814232d1f88a"
+          "hash": "26cc2f07aec14135"
         }
       ],
       "resposta": []
@@ -1099,7 +1148,7 @@
         {
           "nome": "createAutomationRuleSchema",
           "origem": "@/lib/schemas",
-          "hash": "7f5ae4be2ea70bf9"
+          "hash": "e0d08ad8eeb2c4e5"
         }
       ],
       "resposta": []
@@ -1109,7 +1158,7 @@
         {
           "nome": "contactListQuerySchema",
           "origem": "@/lib/schemas",
-          "hash": "07e3a609f4c5df23"
+          "hash": "db565f7c70db0ae6"
         }
       ],
       "resposta": []
@@ -1154,12 +1203,22 @@
       ],
       "resposta": []
     },
+    "/api/v1/contacts/para-a-agenda-do-celular": {
+      "corpo": [
+        {
+          "nome": "corpoSchema",
+          "origem": "local",
+          "hash": "ee0a5869748c98cb"
+        }
+      ],
+      "resposta": []
+    },
     "/api/v1/conversations": {
       "corpo": [
         {
           "nome": "listConversationsQuerySchema",
           "origem": "@/lib/schemas",
-          "hash": "92d560e6e1b357dd"
+          "hash": "f84120ef8f9ac93b"
         }
       ],
       "resposta": []
@@ -1299,12 +1358,32 @@
       ],
       "resposta": []
     },
+    "/api/v1/leads/[id]/checklist/aplicar": {
+      "corpo": [
+        {
+          "nome": "aplicarSchema",
+          "origem": "local",
+          "hash": "1b15ba81f90bd631"
+        }
+      ],
+      "resposta": []
+    },
+    "/api/v1/leads/[id]/checklist/itens": {
+      "corpo": [
+        {
+          "nome": "itemSchema",
+          "origem": "local",
+          "hash": "03fde68daab14995"
+        }
+      ],
+      "resposta": []
+    },
     "/api/v1/leads/at-risk": {
       "corpo": [
         {
           "nome": "querySchema",
           "origem": "local",
-          "hash": "1bb07823e7c174f1"
+          "hash": "ef76f214f76e450d"
         }
       ],
       "resposta": []
@@ -1394,6 +1473,16 @@
       ],
       "resposta": []
     },
+    "/api/v1/metrics/contatos-novos": {
+      "corpo": [
+        {
+          "nome": "querySchema",
+          "origem": "local",
+          "hash": "6970206d97ec0d0b"
+        }
+      ],
+      "resposta": []
+    },
     "/api/v1/metrics/funil": {
       "corpo": [
         {
@@ -1459,7 +1548,7 @@
         {
           "nome": "bodySchema",
           "origem": "local",
-          "hash": "f9576bd3ffc7c6d2"
+          "hash": "42cafa75d55d39f6"
         }
       ],
       "resposta": []
@@ -1470,6 +1559,16 @@
           "nome": "bodySchema",
           "origem": "local",
           "hash": "341874070d107bdd"
+        }
+      ],
+      "resposta": []
+    },
+    "/api/v1/pipelines/[id]/board": {
+      "corpo": [
+        {
+          "nome": "janelaDoQuadroSchema",
+          "origem": "@/lib/kanban/paginacao-do-quadro",
+          "hash": "78c1c6e2d3657a7a"
         }
       ],
       "resposta": []
@@ -1499,7 +1598,7 @@
         {
           "nome": "bodySchema",
           "origem": "local",
-          "hash": "d0bd3e4253372f73"
+          "hash": "1c7a006b45a66762"
         }
       ],
       "resposta": []
@@ -1684,7 +1783,7 @@
         {
           "nome": "periodoSchema",
           "origem": "local",
-          "hash": "b5415df7c9d81027"
+          "hash": "f4cc2c9fb73d1f3e"
         }
       ],
       "resposta": []
@@ -1729,6 +1828,16 @@
       ],
       "resposta": []
     },
+    "/api/v1/settings/assistente-do-crm": {
+      "corpo": [
+        {
+          "nome": "patchSchema",
+          "origem": "local",
+          "hash": "7993653c7dc65729"
+        }
+      ],
+      "resposta": []
+    },
     "/api/v1/settings/atendimento": {
       "corpo": [
         {
@@ -1744,7 +1853,7 @@
         {
           "nome": "configuracaoDeCampanhasSchema",
           "origem": "@/lib/campanhas/configuracao",
-          "hash": "af8d65667f1e2056"
+          "hash": "e4f4dac744d29299"
         }
       ],
       "resposta": []
@@ -1774,7 +1883,7 @@
         {
           "nome": "postSchema",
           "origem": "local",
-          "hash": "5ff99ba20560e6d5"
+          "hash": "7b89ad95fd1d41da"
         }
       ],
       "resposta": []
@@ -1784,7 +1893,7 @@
         {
           "nome": "patchSchema",
           "origem": "local",
-          "hash": "003d90a2184fed36"
+          "hash": "b050b072bd3c602e"
         }
       ],
       "resposta": []
@@ -1804,7 +1913,7 @@
         {
           "nome": "personalizacaoProspeccaoSchema",
           "origem": "@/lib/prospecting/personalizar",
-          "hash": "c7bb8a3c6c5549c0"
+          "hash": "0a368279f92c0c60"
         }
       ],
       "resposta": []
@@ -1814,7 +1923,7 @@
         {
           "nome": "routingConfigSchema",
           "origem": "@/lib/schemas",
-          "hash": "4dba7560f048f69a"
+          "hash": "73be78b19dd6478f"
         }
       ],
       "resposta": []
@@ -1824,7 +1933,7 @@
         {
           "nome": "channelRoutingPatchSchema",
           "origem": "@/lib/schemas/routing",
-          "hash": "42fba74672aad920"
+          "hash": "c90495b58f433d80"
         }
       ],
       "resposta": []
@@ -1854,7 +1963,7 @@
         {
           "nome": "vocabularioDeTagsSchema",
           "origem": "@/lib/schemas/tags",
-          "hash": "ae8fa751d8a15906"
+          "hash": "6b070a0dfc968d9d"
         }
       ],
       "resposta": [

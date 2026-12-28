@@ -37,23 +37,32 @@ import type { SupabaseClient } from "@supabase/supabase-js";
  */
 
 import { audit } from "@/lib/audit";
-import { ApiError } from "@/lib/api/types";
+import { ApiError, FalhaExplicada } from "@/lib/api/types";
 import { pedirSatisfacaoAoEncerrar } from "@/lib/atendimento/satisfacao";
 import { logger } from "@/lib/logger";
+import { RECUSA_DO_ATENDIMENTO_AUTOMATIZADO } from "@/lib/lgpd/recusa-registrada";
+import { COLUNAS_DA_MARCA, marcaPermite } from "@/lib/inbox/pessoal";
+import { conversaSemMensagemDireta } from "@/lib/inbox/travas-do-composer";
 import type { HandlerCtx } from "@/lib/api/handlers/types";
 import { roleAtLeast } from "@/lib/auth/types";
-import { devolverAtendimentoAoAgente } from "@/lib/escalacao/retomada";
+import {
+  camposDaRetomadaDaConversa,
+  devolverAtendimentoAoAgente,
+} from "@/lib/escalacao/retomada";
+import { silencioVigente } from "@/lib/inbox/comando-da-conversa";
 import { exigirControleDaConversa } from "@/lib/inbox/controle-da-conversa";
 import { registrarTrocaDeComando } from "@/lib/inbox/atividade-de-comando";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Conversation } from "@/lib/types/messaging";
+import {
+  fecharConversaComSeguranca,
+  usaEncerramentoSeguro,
+  type OpcoesEncerramentoSeguro,
+} from "@/lib/conversations/encerramento-seguro";
+import { MOTIVO_PAUSA_HUMANA, MOTIVO_PAUSA_INTEGRACAO } from "@/lib/conversations/motivos-de-pausa";
 
 /** O mesmo literal do handoff: `bot_silenced_until > now()` é sempre verdadeiro. */
 export const SILENCIO_DURAVEL = "infinity";
-
-/** O motivo canônico (português; quem traduz é a LEITURA da timeline). */
-export const MOTIVO_PAUSA_HUMANA = "Automático pausado pelo atendente";
-export const MOTIVO_PAUSA_INTEGRACAO = "Automático pausado pela integração";
 
 /** O ctx do handler, e nada além: é ele que as rotas e as tools montam. */
 export type CtxDoComando = Pick<
@@ -71,6 +80,7 @@ interface LinhaDaConversa {
   assignee_kind: string | null;
   service_revision: number;
   bot_silenced_until: string | null;
+  metadata?: unknown;
 }
 
 async function lerConversa(
@@ -81,7 +91,7 @@ async function lerConversa(
   const { data, error } = await supabase
     .from("conversations")
     .select(
-      "id, organization_id, contact_id, channel_session_id, status, assigned_to_user_id, assignee_kind, service_revision, bot_silenced_until",
+      `id, organization_id, contact_id, channel_session_id, status, assigned_to_user_id, assignee_kind, service_revision, bot_silenced_until, metadata, ${COLUNAS_DA_MARCA}`,
     )
     .eq("id", conversationId)
     // ⚠️ O FILTRO DE ORGANIZAÇÃO É A ÚNICA BARREIRA no caminho do token: com
@@ -90,7 +100,10 @@ async function lerConversa(
     .eq("organization_id", ctx.organization_id)
     .maybeSingle();
   if (error) throw new ApiError(500, "internal_error", undefined, ctx.requestId, error.message);
-  if (!data) throw new ApiError(404, "not_found", undefined, ctx.requestId, "Conversa não encontrada.");
+  // Contato pessoal: só o dono da marca comanda a conversa, e o token nunca.
+  if (!data || !marcaPermite(ctx.actor, data)) {
+    throw new ApiError(404, "not_found", undefined, ctx.requestId, "Conversa não encontrada.");
+  }
   return data as unknown as LinhaDaConversa;
 }
 
@@ -221,7 +234,7 @@ export interface ResultadoDaRetomada {
   /** `false` quando uma pessoa segura a conversa ou o contato está travado. */
   automacao_liberada: boolean;
   /** `null` quando liberou; senão, o que segura o automático. */
-  motivo_bloqueio: "responsavel_humano" | "contato_sempre_humano" | null;
+  motivo_bloqueio: "responsavel_humano" | "contato_sempre_humano" | "conversa_sem_mensagem_direta" | null;
   continuidade?: {
     houve_atendimento_humano: boolean;
     resumo: string | null;
@@ -317,8 +330,26 @@ export async function retomarIaHandler(
           "Este contato está marcado como sempre atendimento humano. Para a IA voltar a atendê-lo, remova a marca na ficha do contato.",
         );
       }
-      if (resultado.erro === "contact_state_unreadable") {
+      if (resultado.erro === RECUSA_DO_ATENDIMENTO_AUTOMATIZADO) {
         throw new ApiError(
+          409,
+          "state_conflict",
+          undefined,
+          ctx.requestId,
+          "Este contato recusou o atendimento por IA. A conversa continua com a equipe.",
+        );
+      }
+      if (resultado.erro === "conversa_sem_mensagem_direta") {
+        throw new ApiError(
+          409,
+          "state_conflict",
+          undefined,
+          ctx.requestId,
+          "Comentário público do YouTube não volta ao automático: a IA não tem como responder por mensagem direta. A conversa continua com a equipe.",
+        );
+      }
+      if (resultado.erro === "contact_state_unreadable") {
+        throw new FalhaExplicada(
           500,
           "internal_error",
           undefined,
@@ -326,7 +357,7 @@ export async function retomarIaHandler(
           "Não foi possível conferir o contato desta conversa — nada foi alterado. Tente de novo.",
         );
       }
-      throw new ApiError(
+      throw new FalhaExplicada(
         500,
         "internal_error",
         undefined,
@@ -347,26 +378,30 @@ export async function retomarIaHandler(
     };
   }
 
-  // ── TOKEN: só o silêncio sai ─────────────────────────────────────────────
-  const { error: updErr } = await supabase
-    .from("conversations")
-    .update({ bot_silenced_until: null })
-    .eq("id", conversationId)
-    .eq("organization_id", ctx.organization_id)
-    // Nem `assigned_to_user_id` nem `assignee_kind` entram no payload: é uma
-    // atualização de UMA coluna, e a sabotagem nº 2 é justamente acrescentar a
-    // segunda.
-    .select("id")
-    .maybeSingle();
-  if (updErr) throw new ApiError(500, "internal_error", undefined, ctx.requestId, updErr.message);
-
-  const { data: contato } = await supabase
+  // ── TOKEN: só o silêncio sai; a marca da retomada entra junto (#5568) ─────
+  // Exceção: conversa sem mensagem direta (comentário do YouTube) não perde o
+  // silêncio — a IA não tem por onde responder ali. Mesma régua de
+  // `devolverAtendimentoAoAgente`; a resposta diz que o automático não voltou.
+  if (conversaSemMensagemDireta(conv as { metadata?: Record<string, unknown> | null })) {
+    return { automacao_liberada: false, motivo_bloqueio: "conversa_sem_mensagem_direta" };
+  }
+  const { data: contato, error: contatoErr } = await supabase
     .from("contacts")
-    .select("force_human")
+    .select("force_human, ai_opt_out")
     .eq("id", conv.contact_id ?? "")
     .eq("organization_id", ctx.organization_id)
     .maybeSingle();
-  const contatoTravado = (contato as { force_human?: boolean } | null)?.force_human === true;
+  // `ai_opt_out` é a trava PERMANENTE (issue 2379) e pode estar ligada com
+  // `force_human` desligado. O caminho da tela já a consulta; aqui ela também
+  // veta a automação — a resposta não pode dizer que voltou.
+  const contatoTravado =
+    (contato as { force_human?: boolean; ai_opt_out?: boolean } | null)?.force_human === true ||
+    (contato as { ai_opt_out?: boolean } | null)?.ai_opt_out === true;
+  // Contact_id nulo é conversa sem contato: não há o que conferir. Leitura
+  // falhou ou a linha esperada não veio: sem prova de que a IA pode voltar,
+  // então não se grava a marca (mas o silêncio continua saindo, como antes).
+  const contatoLegivel =
+    contatoErr === null && (conv.contact_id === null || contato !== null);
 
   const bloqueio: ResultadoDaRetomada["motivo_bloqueio"] =
     conv.assignee_kind === "user" || conv.assigned_to_user_id !== null
@@ -374,6 +409,33 @@ export async function retomarIaHandler(
       : contatoTravado
         ? "contato_sempre_humano"
         : null;
+
+  // A marca só nasce de uma retomada REAL: havia silêncio para limpar. Um
+  // retry do integrador (silêncio já nulo) NÃO pode empurrar `ia_retomada.em`
+  // para frente — isso apagaria da amostra do #4714 as mensagens que chegaram
+  // depois da primeira retomada.
+  const agora = new Date();
+  // Silêncio VENCIDO não é retomada: o teto de respostas grava uma data e deixa
+  // o campo preenchido depois de expirar. A régua é a mesma do resto do produto
+  // (`silencioVigente`), não "campo != null" — marcar aí moveria a amostra do
+  // #4714 e adiaria a distribuição sem nada ter sido calado.
+  const silencioAtivo = silencioVigente(conv.bot_silenced_until, agora).vigente;
+  const camposDaConversa =
+    silencioAtivo && bloqueio === null && contatoLegivel
+      ? camposDaRetomadaDaConversa(conv.metadata, "automatica", agora)
+      : { bot_silenced_until: null };
+
+  const { error: updErr } = await supabase
+    .from("conversations")
+    .update(camposDaConversa)
+    .eq("id", conversationId)
+    .eq("organization_id", ctx.organization_id)
+    // Nem `assigned_to_user_id` nem `assignee_kind` entram no payload: é uma
+    // atualização das colunas de retomada, e a sabotagem nº 2 é justamente
+    // acrescentar o dono.
+    .select("id")
+    .maybeSingle();
+  if (updErr) throw new ApiError(500, "internal_error", undefined, ctx.requestId, updErr.message);
 
   await audit({
     action: "conversation.ai_resumed_by_token",
@@ -399,10 +461,17 @@ export interface ResultadoDoFechamento {
   conversation: Conversation;
   /** `null` = ninguém pediu devolução (é o caso do token, por padrão). */
   devolucao: DesfechoDaDevolucao | null;
+  /** Presentes quando o encerramento condicional (`safe_close`) é utilizado. */
+  already_closed?: boolean;
+  idempotent_replay?: boolean;
 }
 
 /**
  * Fecha a conversa pelo `fn_service_status` — a MESMA transição da tela.
+ *
+ * Quando `opcoes` ativa o modo condicional seguro (`safeClose` ou pré-condições),
+ * delega à RPC atômica `fn_safe_close_conversation`, que valida sob lock todas as
+ * condições antes de transicionar via `fn_service_status`.
  *
  * A ordem é o conserto do CR #3323 e não pode ser trocada: devolver ANTES,
  * fechar DEPOIS. O `release` do `fn_conversation_assign` grava `status='open'`, e
@@ -414,13 +483,86 @@ export async function fecharConversaHandler(
   supabase: SupabaseClient,
   ctx: CtxDoComando,
   conversationId: string,
-  opcoes: { expectedRevision?: number; devolverAoAutomatico?: boolean } = {},
+  opcoes: OpcoesEncerramentoSeguro & { devolverAoAutomatico?: boolean } = {},
 ): Promise<ResultadoDoFechamento> {
   const conv = await lerConversa(supabase, ctx, conversationId);
 
   // O convite amplia leitura e resposta, não a autoridade sobre o atendimento.
   // Para token/agente a função é no-op (não são "user").
   await exigirControleDaConversa(supabase, ctx, conv);
+
+  const modoSeguro = usaEncerramentoSeguro(opcoes);
+
+  if (modoSeguro) {
+    if (ctx.actor.type === "ai_agent") {
+      throw new ApiError(
+        403,
+        "forbidden",
+        undefined,
+        ctx.requestId,
+        "Agentes de IA não têm autorização para encerrar conversas diretamente.",
+      );
+    }
+    const resultado = await fecharConversaComSeguranca(createAdminClient(), {
+      organizationId: conv.organization_id,
+      conversationId,
+      requestId: ctx.requestId,
+      opcoes,
+    });
+
+    if (resultado.already_closed || resultado.idempotent_replay) {
+      return {
+        conversation: resultado.conversation,
+        devolucao: null,
+        already_closed: resultado.already_closed,
+        idempotent_replay: resultado.idempotent_replay,
+      };
+    }
+
+    const autor = autorDoAudit(ctx);
+    await audit({
+      action: ctx.actor.type === "user" ? "conversation.closed" : "conversation.closed_by_token",
+      actorUserId: autor.actorUserId,
+      actorApiTokenId: autor.actorApiTokenId,
+      organizationId: conv.organization_id,
+      resourceType: "conversation",
+      resourceId: conversationId,
+      requestId: ctx.requestId,
+      metadata: {
+        safe_close: true,
+        ...(opcoes.idempotencyKey ? { idempotency_key: opcoes.idempotencyKey } : {}),
+      },
+    });
+
+    const pesquisa = await pedirSatisfacaoAoEncerrar(createAdminClient(), {
+      organizationId: conv.organization_id,
+      conversationId,
+      contactId: conv.contact_id,
+      channelSessionId: conv.channel_session_id,
+    });
+    if (pesquisa.pedida) {
+      logger.info("[conversations.close] pesquisa de satisfação enviada", {
+        conversation_id: conversationId,
+        organization_id: conv.organization_id,
+        pedido_id: pesquisa.pedidoId,
+        requestId: ctx.requestId,
+      });
+    } else if (pesquisa.motivo === "falha_ao_enviar" || pesquisa.motivo === "erro") {
+      logger.warn("[conversations.close] pesquisa de satisfação não saiu", {
+        conversation_id: conversationId,
+        organization_id: conv.organization_id,
+        motivo: pesquisa.motivo,
+        requestId: ctx.requestId,
+      });
+    }
+
+    return {
+      conversation: resultado.conversation,
+      devolucao: null,
+      already_closed: false,
+      idempotent_replay: false,
+    };
+  }
 
   const revisaoEsperada = opcoes.expectedRevision ?? conv.service_revision;
   if (revisaoEsperada !== conv.service_revision) {
@@ -462,8 +604,13 @@ export async function fecharConversaHandler(
         // e o setor que a IA escolheu para ele deixa de valer (`limparClassificacaoDaIa`).
         { conversationId, expectedAssignee: dono, limparClassificacaoDaIa: true },
       );
-      if (!resultado.ok && resultado.erro !== "contato_sempre_humano") {
-        // A recusa esperada (`contato_sempre_humano`) não é notícia; o resto é
+      if (
+        !resultado.ok &&
+        resultado.erro !== "contato_sempre_humano" &&
+        resultado.erro !== RECUSA_DO_ATENDIMENTO_AUTOMATIZADO &&
+        resultado.erro !== "conversa_sem_mensagem_direta"
+      ) {
+        // A recusa esperada (marca permanente ou recusa do titular) não é notícia; o resto é
         // falha de banco no meio do gesto e precisa de rastro — o fechamento já
         // seguiu, então esta linha é o único lugar em que ela aparece.
         logger.error("[conversations.close] devolução ao automático falhou antes de fechar", {

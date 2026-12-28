@@ -18,6 +18,7 @@ import {
   newerOfficialRelease,
   supportsForcedUpdate,
 } from "@/lib/system/runtime-identity";
+import { agendamentoDaTela, lerAgendamentoAtivo } from "@/lib/system/agendamento";
 import { extractChangelogRange } from "@/lib/system/changelog";
 import { retratoDoHostVelho } from "@/lib/system/retrato";
 import {
@@ -98,8 +99,7 @@ export async function GET(_req: NextRequest): Promise<Response> {
   const rollbackSuperado =
     identity.status === "legacy" &&
     rollbackFoiSuperado(version?.updated_at, run?.finished_at, current, run);
-  const appVersion = process.env.APP_VERSION?.trim();
-  const falhaDesmentidaPeloApp = rollbackDesmentidoPeloApp(run, appVersion, identity);
+  const falhaDesmentidaPeloApp = rollbackDesmentidoPeloApp(run, process.env.APP_VERSION, identity);
   const falhaSuperada =
     (run?.status === "failed_rolled_back" || run?.status === "failed") &&
     (rollbackSuperado || falhaDesmentidaPeloApp);
@@ -135,14 +135,8 @@ export async function GET(_req: NextRequest): Promise<Response> {
       ? run.from_version
       : current;
 
-  // Identifica a imagem deste app sem inferir o estado dos demais serviços.
-  const installed = {
-    current_version: running,
-    app_version: appVersion && !/^(dev|local|smoke)$/i.test(appVersion) ? appVersion : null,
-    identity,
-  };
   if (!user.is_platform_admin) {
-    return ok({ ...installed, is_owner: false });
+    return ok({ current_version: running, is_owner: false, identity });
   }
 
   const latest = version?.latest_version ?? "";
@@ -208,8 +202,22 @@ export async function GET(_req: NextRequest): Promise<Response> {
   // honesta — não há o que avisar.
   const smtpConfigurado = !(await semSmtpNaInstalacao());
 
+  // O agendamento pendente (ou em curso) da atualização — só o dono o vê, com a
+  // versão travada e o motivo de um adiamento. Recurso opcional: uma leitura que
+  // falha (clone sem a migration, banco instável) vira "sem agendamento" e NÃO
+  // derruba a tela inteira da atualização.
+  let schedule: ReturnType<typeof agendamentoDaTela> = null;
+  try {
+    schedule = agendamentoDaTela(await lerAgendamentoAtivo(db, now), latest, now);
+  } catch (err) {
+    logger.warn("[system/version] leitura do agendamento falhou", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   return ok({
-    ...installed,
+    current_version: running,
+    identity,
     runtime_services: observation.success ? observation.data.services : null,
     official_latest_version: officialLatest,
     // #4955 — a release EXISTE (o host viu a tag publicada) e o host ainda não
@@ -225,6 +233,7 @@ export async function GET(_req: NextRequest): Promise<Response> {
       now,
     ),
     smtp_configured: smtpConfigurado,
+    schedule,
     latest_version: latest,
     update_available:
       // `!acabouDeInstalar` é o degrau histórico: na janela logo após um

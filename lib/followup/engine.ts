@@ -1,4 +1,6 @@
 import type { VariaveisDoModelo } from "@/lib/channels/meta/variaveis-do-fluxo";
+import type { EnviarComo } from "@/lib/messaging/media/enviar-como";
+import { normalizarNota, type FaixaDaNota } from "@/lib/leads/score-writer";
 import type { JobClaim } from "@/lib/agent-engine/queue/claim";
 import { assertAgendaEffectSupabase } from "@/lib/agenda/efeito";
 import { AgendaPuladoError } from "@/lib/agenda/escolha-no-envio";
@@ -26,9 +28,12 @@ import {
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { idsDoContatoEGemeos } from "@/lib/channels/contato-por-telefone";
+import { SESSION_HEALTHY_STATUS } from "@/lib/agent-engine/edge/crm/session-watchdog";
+import { MARCADOR_DE_RETENCAO, MARCADOR_DO_CANAL_RETIDO } from "@/lib/agent-engine/queue/queue";
 import { portaDaAplicacao } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { instanteDoBanco } from "@/lib/tempo/agora";
 import { idiomaDoAviso, preencher } from "@/lib/i18n/idioma-do-aviso";
 import { IDIOMA_PADRAO, normalizarIdioma, type Idioma } from "@/lib/i18n/idiomas";
 
@@ -42,6 +47,7 @@ import {
   latestRepeatIndex,
   occupancyEventCount,
   pisoDoInboundDaEspera,
+  esperaDoEnvioNaFila,
   rechecksOciososDaAcao,
   turnoDaAcaoDescartado,
   actionTurnCompleted,
@@ -49,6 +55,7 @@ import {
   repeatTakenFromEvents,
   repeatTotalFromEvents,
   resolveWaitPhase,
+  inboundEContinuacaoDaClassificacao,
   selectEdge,
   ultimoDesfechoDe,
   type EnrollmentEventRef,
@@ -57,6 +64,7 @@ import {
   type EnrollmentStatus,
   type LeadFacts,
   type NodeResult,
+  type TurnoDeEnvioPendente,
 } from "./node-handlers";
 import { coletarEsperasAdaptativas, type EsperaAdaptativa, type TimingPlan } from "./timing-plan";
 import {
@@ -68,6 +76,7 @@ import { funilUnicoDasEtapas, idsDeEtapaCitados } from "./etapas-citadas";
 import { desvioAntesDoEnvio } from "./condicao-antes-do-envio";
 import { etiquetasDoLead } from "./etiquetas-do-lead";
 import { criarTarefaInterna as criarTarefaNoCrm } from "@/lib/tarefas/criar-tarefa";
+import { ORIGEM_FLUXO_DE_FOLLOWUP } from "@/lib/tarefas/vocabulario-de-origem";
 import { moveLeadHandler } from "@/app/api/v1/leads/_handler";
 import type { HandlerCtx } from "@/lib/api/handlers/types";
 import { ApiError } from "@/lib/api/types";
@@ -138,6 +147,21 @@ export interface FollowupJobRequest {
      */
     fixed_media_url?: string;
     /**
+     * #5277 (item 1) — o arquivo subido PELA TELA do passo, como caminho do
+     * bucket privado (`{org}/followups/<uuid>.<ext>`). Vai no job como
+     * REFERÊNCIA, nunca como URL assinada: a espera de um follow-up é de dias, e
+     * a assinatura morreria antes do disparo. Quem assina é o envio
+     * (`resolverMidiaDoPasso`). Ausente nos jobs já enfileirados e no passo só
+     * com `media_url` — os dois seguem como antes.
+     */
+    fixed_media_storage_path?: string;
+    /**
+     * COMO o anexo do passo aparece no WhatsApp (figurinha ou nota de vídeo). Vai
+     * só quando o passo tem anexo E a escolha; quem aplica é o envio
+     * (`aplicarEnviarComo`), que conhece o tipo do arquivo resolvido.
+     */
+    fixed_enviar_como?: EnviarComo;
+    /**
      * action (mode 'template') — id em `message_templates` (texto pronto) OU em
      * `meta_templates` (modelo aprovado do canal, o único que sai com a janela de 24 h
      * fechada). O turno resolve qual dos dois é e envia sem modelo de IA.
@@ -166,6 +190,12 @@ export interface AdminClient {
    * nada a segura. Só fluxo de silêncio — ver `retorno-segura-o-fluxo.ts`.
    */
   retornoQueSeguraOFluxo?(enrollment: EnrollmentRow): Promise<string | null>;
+  /**
+   * O turno de envio desta inscrição, neste nó, que ainda está `pending` na fila;
+   * `null` quando não há (#7201). Opcional como os demais: sem ele o motor conta
+   * toda rechecagem como ociosa, que é o comportamento de antes.
+   */
+  turnoDeEnvioPendente?(enrollment: EnrollmentRow): Promise<TurnoDeEnvioPendente | null>;
   claimDueEnrollments(limit: number, leaseSeconds: number): Promise<EnrollmentRow[]>;
   loadFlowGraph(orgId: string, versionId: string): Promise<FlowGraph | null>;
   /**
@@ -182,6 +212,20 @@ export interface AdminClient {
      * CONTATO, porque a campanha de prospecção só grava a do contato.
      */
     tags: string[];
+    /**
+     * A nota de chance de compra e a faixa (`crm_lead_scores`, pelo `lead_id`).
+     * Opcionais no adaptador para não quebrar quem já implementa: ausente é
+     * "lead sem nota", e a condição responde `false` (`condicao-por-nota.ts`).
+     */
+    ai_probability?: number | null;
+    ai_probability_band?: FaixaDaNota | null;
+    /**
+     * #5350 — o motivo da perda do negócio (`crm_leads.lost_reason`), para a
+     * condição «Motivo da perda». `null` = aberto ou perdido sem motivo.
+     * Opcional no adaptador de teste: ausente é ausência, e o motor responde
+     * `false` em vez de inventar motivo.
+     */
+    lost_reason?: string | null;
     contact_name?: string | null;
     custom_fields?: Record<string, unknown>;
   }>;
@@ -245,9 +289,22 @@ export interface AdminClient {
     organization_id: string;
     contact_id: string;
     enrollment_id: string;
+    /**
+     * O nó `internal_task` que criou a tarefa (#5345). Vai para
+     * `crm_tasks.followup_node_id`, ao lado da inscrição: é a chave que a
+     * condição `task_status` consulta para saber se A TAREFA DESTE NÓ foi concluída.
+     */
+    node_id: string;
     /** O config do nó, já validado pelo `flowGraphSchema.parse`. */
     config: Extract<FlowNode, { type: "internal_task" }>["config"];
   }): Promise<void>;
+  /**
+   * Os status das tarefas que ESTE fluxo criou, por id do nó `internal_task`
+   * (#5345). Opcional, como os demais avisos deste adaptador: sem ele a
+   * condição `task_status` responde FALSO (não medido não autoriza envio), e o
+   * tick roda igual. Só é chamado quando o grafo pergunta.
+   */
+  loadTarefasDoFluxo?(orgId: string, enrollmentId: string): Promise<Record<string, string>>;
   /**
    * Nó `move_lead` (#2065): move o card para outra etapa. Mesma razão de
    * `criarTarefaInterna` — opcional, o tick nunca trava; omitida, o nó AVANÇA
@@ -482,6 +539,13 @@ function turnPayloadExtras(
         ? { fixed_variacoes: ordem.map((redacao) => interpolarVolta(redacao, events, contexto)) }
         : {}),
       ...(node.config.media_url ? { fixed_media_url: node.config.media_url } : {}),
+      // #5277 — o arquivo subido na tela vai como CAMINHO: quem assina é o envio.
+      ...(node.config.media_storage_path
+        ? { fixed_media_storage_path: node.config.media_storage_path }
+        : {}),
+      ...(node.config.enviar_como && (node.config.media_url || node.config.media_storage_path)
+        ? { fixed_enviar_como: node.config.enviar_como }
+        : {}),
     };
   }
   if (node.type === "action" && node.config.mode === "template") {
@@ -746,6 +810,7 @@ async function applyResult(
         organization_id: enrollment.organization_id,
         contact_id: enrollment.contact_id,
         enrollment_id: enrollment.id,
+        node_id: node.id,
         config: node.config,
       });
     } catch (err) {
@@ -1052,11 +1117,13 @@ async function processEnrollment(
     // retorno: o atendimento que o originou ACABOU. Quem espera dias volta e
     // encontra a inscrição cancelada com um motivo que parece rotina.
     //
-    // Reancorar aqui não é opção: `beginServiceAtOrigin` é explícito em
-    // "nunca usado por job/tick/retry", e fronteira nula é recusada de
-    // propósito (`assertCurrentServiceBoundary`, e o teste que a vigia). Enquanto
-    // a decisão de arquitetura não vem, o dever é tornar a perda VISÍVEL — um
-    // acompanhamento que some sem aviso é a ilha que a doutrina proíbe.
+    // Reancorar aqui não é opção: `beginServiceAtOrigin` abre atendimento no
+    // momento da INSCRIÇÃO (à mão ou pelo gatilho de evento — doc 478), nunca
+    // para renovar a fronteira de uma inscrição que já existe; e fronteira nula
+    // é recusada de propósito (`assertCurrentServiceBoundary`, e o teste que a
+    // vigia). Reancorar no tick seria outra decisão; até lá, o dever é tornar a
+    // perda VISÍVEL — um acompanhamento que some sem aviso é a ilha que a
+    // doutrina proíbe.
     // O MOTIVO NOMEIA A CAUSA (as duas guardas lançam o MESMO erro). Para o
     // `dormente` o ramo abaixo só alcança a FRONTEIRA — a guarda de agenda é
     // pulada para ele, acima — mas a frase sai da mesma tabela, para que
@@ -1158,25 +1225,49 @@ async function processEnrollment(
   const temEsperaComHorario = graph.nodes.some(
     (n) => n.type === "wait" && n.config.mode === "fixed" && n.config.ate_o_horario !== undefined,
   );
+  // #5346 — a espera por data também pergunta pelo relógio da organização: o
+  // alvo é o dia de calendário do campo, e meia-noite em UTC acordaria o
+  // "retomar dia 02/12" três horas antes no fuso de Brasília.
+  const temEsperaPorData = graph.nodes.some(
+    (n) => n.type === "wait" && n.config.mode === "until_lead_date",
+  );
   const fusoDaOrg =
-    (temRegraDeData || temEsperaComHorario) && db.loadFusoDaOrganizacao
+    (temRegraDeData || temEsperaComHorario || temEsperaPorData) && db.loadFusoDaOrganizacao
       ? await db.loadFusoDaOrganizacao(enrollment.organization_id)
+      : null;
+
+  // A condição «a tarefa deste fluxo foi concluída?» (#5345) pergunta ao BANCO,
+  // não ao evento: o status muda por FORA do fluxo (alguém conclui a tarefa na
+  // tela) e é justamente durante a espera que isso acontece. Lido só quando o
+  // grafo pergunta, como o funil e o fuso.
+  const temRegraDeTarefa = graph.nodes.some(
+    (n) => n.type === "condition" && n.config.checks.some((c) => c.field === "task_status"),
+  );
+  const tarefasDoFluxo =
+    temRegraDeTarefa && db.loadTarefasDoFluxo
+      ? await db.loadTarefasDoFluxo(enrollment.organization_id, enrollment.id)
       : null;
 
   const lead: LeadFacts = {
     fuso: fusoDaOrg,
     lead_stage: leadRow.lead_stage,
+    // #5350 — só a LINHA do negócio, nunca o histórico: motivo é dado do card.
+    lost_reason: leadRow.lost_reason ?? null,
     tags: leadRow.tags,
     steps_taken: enrollment.steps_taken,
     // Preenchido LOGO ABAIXO, depois que os eventos forem lidos: o desfecho do
     // passo anterior é dado que mora nos eventos, não na linha do lead.
     last_outcome: null,
+    ai_probability: leadRow.ai_probability ?? null,
+    ai_probability_band: leadRow.ai_probability_band ?? null,
     contact_name: leadRow.contact_name ?? null,
     custom_fields: leadRow.custom_fields,
+    tarefas_do_fluxo: tarefasDoFluxo,
   };
 
   let waitElapsed: boolean | undefined;
   let wokeEarly: boolean | undefined;
+  let continuacaoDaClassificacao: boolean | undefined;
   let actionEnqueued: boolean | undefined;
   let actionRecheckCount: number | undefined;
   let actionCompleted: boolean | undefined;
@@ -1229,6 +1320,15 @@ async function processEnrollment(
       const wakeKey = `${node.id}:${enrollment.steps_taken}:wake`;
       wokeEarly = events.some((e) => e.node_id === node.id && e.idempotency_key === wakeKey);
     }
+    // #5752 × #5759 — na PRIMEIRA passada do `wait` o wake pode ser a mensagem
+    // que a classificação ainda estava aplicando (não corta) ou a resposta ao
+    // envio que veio antes da espera (corta). Quem separa é o evento do passo
+    // anterior, que já está na trilha. Vale para qualquer wake do `wait` (o
+    // tick do cron e o de `aplicarTextoNosFollowups`), inclusive o derivado do
+    // texto inline logo abaixo.
+    if (node.type === "wait") {
+      continuacaoDaClassificacao = inboundEContinuacaoDaClassificacao(events, enrollment.steps_taken);
+    }
     if (node.type === "action") {
       // Turno descartado pela suspensão: a estadia RETOMA com um turno novo.
       actionEnqueued = waitElapsed && !turnoDaAcaoDescartado(events, node.id);
@@ -1237,6 +1337,34 @@ async function processEnrollment(
       // `rechecksOciososDaAcao` / `EVENTO_ACAO_ADIADA` em node-handlers.ts.
       actionRecheckCount = rechecksOciososDaAcao(events, node.id);
       actionCompleted = actionTurnCompleted(events, node.id);
+
+      // #7201 — O ENVIO ESPERA NA FILA, E O WORKER ESTÁ VIVO. Retido porque o canal
+      // não envia, ou liberado com a vez marcada para depois: as duas esperas
+      // contavam como turno que nunca fecha e matavam a inscrição.
+      //
+      // Não é um passo: `steps_taken` não sobe (uma queda de dias esgotaria o
+      // `max_steps`) e a chave não é a do passo, então o turno na fila continua
+      // sendo o atual para `fn_followup_job_current`. Uma linha por espera no
+      // histórico, e não uma por hora: a chave repetida é ignorada.
+      if (actionEnqueued && !actionCompleted) {
+        const voltaEm = esperaDoEnvioNaFila((await db.turnoDeEnvioPendente?.(enrollment)) ?? null, clock());
+        if (voltaEm) {
+          await db.insertEnrollmentEvent({
+            organization_id: enrollment.organization_id,
+            enrollment_id: enrollment.id,
+            node_id: node.id,
+            event_type: "action_recheck",
+            payload: { next_eval_at: voltaEm.toISOString(), envio_em_espera: true },
+            idempotency_key: `${node.id}:${enrollment.steps_taken}:em_espera`,
+          });
+          await db.updateEnrollment(enrollment.id, enrollment.organization_id, {
+            next_eval_at: voltaEm.toISOString(),
+            claimed_until: null,
+          });
+          summary.scheduled++;
+          return;
+        }
+      }
     }
   }
   const textoInbound = inboundBodyOverride?.trim() ?? "";
@@ -1283,6 +1411,7 @@ async function processEnrollment(
     clock,
     waitElapsed,
     wokeEarly,
+    continuacaoDaClassificacao,
     lastInboundBody,
     actionEnqueued,
     actionRecheckCount,
@@ -1395,6 +1524,29 @@ export async function runFollowupTick(deps: TickDeps, opts?: { limit?: number })
   return summary;
 }
 
+export interface TarefaDoFluxoLida {
+  followup_node_id: string | null;
+  status: string;
+  created_at: Date | string;
+}
+
+/**
+ * O status de cada nó `internal_task` desta execução (#5345). Com ciclo no
+ * grafo, o MESMO nó pode ter criado mais de uma tarefa: vale a mais RECENTE —
+ * é ela que diz se a ligação desta volta aconteceu. A escolha é por
+ * `created_at`, não pela ordem em que o banco devolveu as linhas.
+ */
+export function statusDasTarefasPorNo(linhas: readonly TarefaDoFluxoLida[]): Record<string, string> {
+  const maisRecente = new Map<string, { status: string; em: number }>();
+  for (const linha of linhas) {
+    if (!linha.followup_node_id) continue;
+    const em = new Date(linha.created_at).getTime();
+    const atual = maisRecente.get(linha.followup_node_id);
+    if (!atual || em >= atual.em) maisRecente.set(linha.followup_node_id, { status: linha.status, em });
+  }
+  return Object.fromEntries([...maisRecente].map(([no, { status }]) => [no, status]));
+}
+
 /** Production adapter: `AdminClient` backed by the real Supabase service-role client. */
 export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
   const revisions=new Map<string,number>();
@@ -1439,6 +1591,50 @@ export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
       // continua dentro de `assertAgendaEffectSupabase`.
       const escolha = await escolhaDoFluxo(admin, enrollment.organization_id, enrollment.id);
       await assertAgendaEffectSupabase(admin,{organizationId:enrollment.organization_id,contactId:enrollment.contact_id,enrollmentId:enrollment.id,nodeId:enrollment.current_node_id,escolhaNoEnvio:escolha});
+    },
+    async turnoDeEnvioPendente(enrollment) {
+      const { data: job, error } = await admin
+        .from("job_queue")
+        .select("run_after, created_at, payload")
+        .eq("organization_id", enrollment.organization_id)
+        .eq("contact_id", enrollment.contact_id)
+        .eq("kind", "followup_turn")
+        .eq("status", "pending")
+        .eq("payload->>followup_enrollment_id", enrollment.id)
+        .eq("payload->>node_id", enrollment.current_node_id)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!job) return null;
+      const payload = (job.payload ?? {}) as Record<string, unknown>;
+      // `in`, e não o valor: é a leitura de `jobRetidoSql` (`payload ? marca`).
+      if (!(MARCADOR_DE_RETENCAO in payload)) {
+        // Os dois saem em ISO UTC, que se compara como texto; ilegível vira `null`.
+        const sai = instanteDoBanco(job.run_after);
+        const nasceu = instanteDoBanco(job.created_at);
+        const marcado = sai !== null && nasceu !== null && sai > nasceu;
+        return { retido: false, canal_segura: false, run_after: marcado ? sai : null };
+      }
+      const canal = payload[MARCADOR_DO_CANAL_RETIDO];
+      if (typeof canal !== "string") return { retido: true, canal_segura: false, run_after: null };
+      const [sessao, saude] = await Promise.all([
+        admin.from("channel_sessions").select("status, archived_at")
+          .eq("organization_id", enrollment.organization_id).eq("id", canal).maybeSingle(),
+        admin.from("channel_session_health").select("health_hold_active")
+          .eq("organization_id", enrollment.organization_id).eq("channel_session_id", canal).maybeSingle(),
+      ]);
+      if (sessao.error) throw new Error(sessao.error.message);
+      if (saude.error) throw new Error(saude.error.message);
+      return {
+        retido: true,
+        // Canal apagado ou arquivado não volta: esperar por ele seria para sempre.
+        canal_segura:
+          sessao.data !== null &&
+          sessao.data.archived_at === null &&
+          (sessao.data.status !== SESSION_HEALTHY_STATUS || saude.data?.health_hold_active === true),
+        run_after: null,
+      };
     },
     async claimDueEnrollments(limit, leaseSeconds) {
       const { data, error } = await admin.rpc("fn_claim_due_followup_enrollments", {
@@ -1493,7 +1689,9 @@ export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
       // contato, quem decide não pode ser quem mudou por último.
       const doContato = admin
         .from("crm_leads")
-        .select("stage_id, tags, custom_fields")
+        // A nota vem embutida no MESMO select: `crm_lead_scores` é 1:1 com o
+        // negócio (PK = `lead_id`), e o PostgREST devolve `numeric` como número.
+        .select("stage_id, tags, custom_fields, lost_reason, crm_lead_scores(ai_probability, ai_probability_band)")
         .eq("organization_id", orgId)
         .eq("contact_id", contactId);
       const [{ data: lead, error: leadErr }, { data: contact, error: contactErr }] = await Promise.all([
@@ -1511,6 +1709,9 @@ export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
           : {};
       return {
         lead_stage: lead?.stage_id ?? null,
+        // #5350 — o motivo da perda vem da MESMA linha do negócio que a etapa:
+        // duas leituras do card poderiam devolver dois cards diferentes.
+        lost_reason: lead?.lost_reason ?? null,
         // #4586 — as duas caixas. A campanha de prospecção grava a etiqueta do
         // nicho no CONTATO; o #4606 passou a copiá-la para o card, mas só no
         // nascimento (card antigo, e etiqueta posta no Inbox/ficha, ficam sem).
@@ -1518,6 +1719,8 @@ export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
         tags: etiquetasDoLead(lead?.tags, contact?.tags),
         contact_name: contact?.name ?? null,
         custom_fields: custom,
+        // Um PostgREST antigo devolve o embed 1:1 como lista; o atual, como objeto.
+        ...normalizarNota(Array.isArray(lead?.crm_lead_scores) ? lead.crm_lead_scores[0] : lead?.crm_lead_scores),
       };
     },
     /**
@@ -1627,6 +1830,18 @@ export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
       });
       if (error) throw new Error(error.message);
     },
+    async loadTarefasDoFluxo(orgId, enrollmentId) {
+      // SQL pela porta, como `criarTarefaInterna` logo abaixo: as colunas
+      // nasceram agora (#5345) e o tipo gerado do Supabase ainda não as conhece.
+      const linhas = await portaDaAplicacao().query<TarefaDoFluxoLida>(
+        `select followup_node_id, status, created_at
+           from crm_tasks
+          where organization_id = $1
+            and followup_enrollment_id = $2`,
+        [orgId, enrollmentId],
+      );
+      return statusDasTarefasPorNo(linhas);
+    },
     async criarTarefaInterna(item) {
       // O negócio NÃO vem na inscrição (migration 0054 guarda o contato), então
       // ele é resolvido aqui do mesmo jeito que `loadLeadFacts` resolve: o
@@ -1653,6 +1868,10 @@ export function createSupabaseAdminClient(admin: SupabaseClient): AdminClient {
         contactId: item.contact_id,
         descricao: null,
         origem: `followup:${item.enrollment_id}`,
+        // O vínculo que a condição `task_status` consulta (#5345).
+        sourceKind: ORIGEM_FLUXO_DE_FOLLOWUP,
+        followupEnrollmentId: item.enrollment_id,
+        followupNodeId: item.node_id,
       });
       if (!resultado.ok) {
         logger.warn("followup_internal_task_skipped", {

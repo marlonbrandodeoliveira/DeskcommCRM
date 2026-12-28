@@ -30,40 +30,30 @@
   var ROTA_MENSAGENS = "/api/v1/webchat/mensagens";
   var ROTA_EVENTOS = "/api/v1/webchat/eventos";
   var TELEFONE_INTERNACIONAL = /^\+[0-9]{8,15}$/;
+  /** DDD (dois dígitos, sem zero) e celular de 9 dígitos com 9 na frente, ou fixo de 8. */
+  var TELEFONE_BR = /^[1-9][1-9](9[0-9]{8}|[2-5][0-9]{7})$/;
   var SEPARADORES_DO_TELEFONE = /[\s().-]/g;
   var EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   var POLITICA_HTTP = /^https?:\/\/\S+$/i;
-  var ROTULOS = { nome: "Seu nome", telefone: "Seu telefone", email: "Seu e-mail" };
   var TIPOS = { nome: "text", telefone: "tel", email: "email" };
   var AUTOCOMPLETE = { nome: "name", telefone: "tel", email: "email" };
   var ESTADOS_DO_ATENDIMENTO = ["sem_agente", "aberto", "fechado"];
-  var AVISO_SEM_AGENTE = "Recebemos sua mensagem. Nossa equipe responde por aqui.";
-  var AVISO_FORA_SEM_VOLTA =
-    "Estamos fora do horário de atendimento. Deixe sua mensagem que respondemos assim que voltarmos.";
+  var TAG_BCP47 = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$/;
 
+  // Só posição e espaço. Cor, borda e letra ficam nas classes da folha da janela
+  // (janela-html.ts): estilo no elemento venceria o CSS personalizado da organização.
   var ESTILO_VISITANTE = {
     alignSelf: "flex-end",
     maxWidth: "80%",
-    background: "var(--cor)",
-    color: "var(--cor-texto)",
     padding: ".5rem .7rem",
-    borderRadius: "10px",
   };
   var ESTILO_ATENDENTE = {
     alignSelf: "flex-start",
     maxWidth: "80%",
-    background: "#f3f4f6",
-    color: "#1f2937",
     padding: ".5rem .7rem",
-    borderRadius: "10px",
   };
   var ESTILO_BOTAO = {
     padding: ".55rem .9rem",
-    border: "0",
-    borderRadius: "8px",
-    background: "var(--cor)",
-    color: "var(--cor-texto)",
-    font: "inherit",
     cursor: "pointer",
     alignSelf: "flex-start",
   };
@@ -132,6 +122,40 @@
     return { estado: bruto.estado, abreEm: abreEm, aviso: aviso };
   }
 
+  /*
+   * O idioma da janela. O servidor manda em `#webchat-config` o `idioma` (etiqueta BCP-47) e os
+   * `textos`: a frase em português do Brasil, como está escrita aqui, e a tradução no idioma da
+   * organização (lib/channels/webchat/textos-da-janela.ts). Frase sem tradução sai como está, então
+   * a janela nunca mostra uma chave crua. `iniciar` preenche os dois a cada carga.
+   */
+  var TEXTOS = {};
+  var IDIOMA = "pt-BR";
+
+  function definirIdioma(config) {
+    var textos = config && config.textos;
+    TEXTOS = textos && typeof textos === "object" && !Array.isArray(textos) ? textos : {};
+    var tag = config && config.idioma;
+    IDIOMA = typeof tag === "string" && TAG_BCP47.test(tag) ? tag : "pt-BR";
+  }
+
+  /** A frase no idioma da janela; `{marcadores}` trocados numa passada só. */
+  function t(frase, valores) {
+    var texto =
+      Object.prototype.hasOwnProperty.call(TEXTOS, frase) && typeof TEXTOS[frase] === "string"
+        ? TEXTOS[frase]
+        : frase;
+    if (!valores) return texto;
+    return texto.replace(/\{([A-Za-z_]+)\}/g, function (marcador, nome) {
+      return Object.prototype.hasOwnProperty.call(valores, nome) ? String(valores[nome]) : marcador;
+    });
+  }
+
+  function rotuloDoCampo(campo) {
+    if (campo === "nome") return t("Seu nome");
+    if (campo === "telefone") return t("Seu telefone");
+    return t("Seu e-mail");
+  }
+
   function doisDigitos(numero) {
     return numero < 10 ? "0" + numero : String(numero);
   }
@@ -139,17 +163,17 @@
   /** Quando o atendimento volta, no relógio do aparelho. Sem data válida, o texto sem hora. */
   function textoDaVolta(abreEm) {
     var data = abreEm ? new Date(abreEm) : null;
-    if (!data || isNaN(data.getTime())) return AVISO_FORA_SEM_VOLTA;
-    return (
-      "Estamos fora do horário de atendimento. Voltamos às " +
-      doisDigitos(data.getHours()) +
-      ":" +
-      doisDigitos(data.getMinutes()) +
-      " de " +
-      doisDigitos(data.getDate()) +
-      "/" +
-      doisDigitos(data.getMonth() + 1) +
-      " (no horário do seu aparelho)."
+    if (!data || isNaN(data.getTime())) {
+      return t(
+        "Estamos fora do horário de atendimento. Deixe sua mensagem que respondemos assim que voltarmos.",
+      );
+    }
+    return t(
+      "Estamos fora do horário de atendimento. Voltamos às {hora} de {data} (no horário do seu aparelho).",
+      {
+        hora: doisDigitos(data.getHours()) + ":" + doisDigitos(data.getMinutes()),
+        data: doisDigitos(data.getDate()) + "/" + doisDigitos(data.getMonth() + 1),
+      },
     );
   }
 
@@ -186,12 +210,61 @@
     return modo === "oculto" || modo === "obrigatorio" ? modo : "opcional";
   }
 
+  /** Os dígitos do número nacional: sem o zero de tronco e sem o 55 de quem o digitou sem o +. */
+  function digitosNacionaisBR(texto) {
+    var digitos = texto.replace(/\D/g, "").replace(/^0+/, "");
+    if ((digitos.length === 12 || digitos.length === 13) && digitos.slice(0, 2) === "55") {
+      return digitos.slice(2);
+    }
+    return digitos;
+  }
+
+  /** `(11) 99999-9999` enquanto a pessoa digita. Com + na frente é outro país: fica como está. */
+  function mascararTelefoneBR(texto) {
+    var valor = String(texto == null ? "" : texto);
+    if (valor.trim().charAt(0) === "+") return valor;
+    var digitos = digitosNacionaisBR(valor);
+    if (digitos.length <= 2) return digitos;
+    var resto = digitos.slice(2);
+    var corte = resto.length > 8 ? 5 : 4;
+    var numero = resto.length > corte ? resto.slice(0, corte) + "-" + resto.slice(corte) : resto;
+    return "(" + digitos.slice(0, 2) + ") " + numero;
+  }
+
+  /** O telefone em formato internacional, ou nulo. Só com `pais` "BR" o +55 é completado. */
+  function telefoneInternacional(bruto, pais) {
+    var limpo = bruto.replace(SEPARADORES_DO_TELEFONE, "");
+    if (TELEFONE_INTERNACIONAL.test(limpo)) return limpo;
+    if (pais !== "BR" || !/^[0-9]+$/.test(limpo)) return null;
+    var nacional = digitosNacionaisBR(limpo);
+    return TELEFONE_BR.test(nacional) ? "+55" + nacional : null;
+  }
+
+  /** Reescreve o campo com a máscara, com o cursor depois do mesmo dígito em que estava. */
+  function aplicarMascara(entrada) {
+    var antes = entrada.value;
+    var depois = mascararTelefoneBR(antes);
+    if (depois === antes) return;
+    var cursor = entrada.selectionStart;
+    var noFim = cursor === null || cursor >= antes.length;
+    var faltam = noFim ? 0 : antes.slice(0, cursor).replace(/\D/g, "").length;
+    entrada.value = depois;
+    if (noFim) return;
+    var posicao = 0;
+    while (posicao < depois.length && faltam > 0) {
+      if (/\d/.test(depois.charAt(posicao))) faltam -= 1;
+      posicao += 1;
+    }
+    entrada.setSelectionRange(posicao, posicao);
+  }
+
   /**
    * Confere o formulário de coleta. Campo oculto não entra. Obrigatório vazio recusa.
-   * Telefone só em formato internacional, depois de tirar separadores. E-mail com formato.
+   * Telefone sai em formato internacional: com `pais` "BR", DDD + número ganha o +55; sem país,
+   * só o que veio com +. E-mail com formato.
    * `contato` leva só o que foi preenchido, ou fica nulo.
    */
-  function validarColeta(valores, coleta) {
+  function validarColeta(valores, coleta, pais) {
     var erros = {};
     var contato = {};
     CAMPOS.forEach(function (campo) {
@@ -200,28 +273,30 @@
       var bruto = String(valores[campo] == null ? "" : valores[campo]).trim();
       var obrigatorio = modo === "obrigatorio";
       if (campo === "telefone") {
-        var limpo = bruto.replace(SEPARADORES_DO_TELEFONE, "");
-        if (limpo === "") {
-          if (obrigatorio) erros[campo] = "Informe seu telefone.";
-        } else if (!TELEFONE_INTERNACIONAL.test(limpo)) {
+        var telefone = telefoneInternacional(bruto, pais);
+        if (bruto.replace(SEPARADORES_DO_TELEFONE, "") === "") {
+          if (obrigatorio) erros[campo] = t("Informe seu telefone.");
+        } else if (telefone === null) {
           erros[campo] =
-            "Use o telefone com + e o código do país, por exemplo +55 11 99999-9999.";
+            pais === "BR"
+              ? t("Confira o telefone: DDD e número, por exemplo (11) 99999-9999.")
+              : t("Use o telefone com + e o código do país, por exemplo +55 11 99999-9999.");
         } else {
-          contato.telefone = limpo;
+          contato.telefone = telefone;
         }
       } else if (campo === "email") {
         if (bruto === "") {
-          if (obrigatorio) erros[campo] = "Informe seu e-mail.";
+          if (obrigatorio) erros[campo] = t("Informe seu e-mail.");
         } else if (!EMAIL.test(bruto) || bruto.length > LIMITES_COLETA.email) {
-          erros[campo] = "E-mail em formato inválido.";
+          erros[campo] = t("E-mail em formato inválido.");
         } else {
           contato.email = bruto;
         }
       } else {
         if (bruto === "") {
-          if (obrigatorio) erros[campo] = "Informe seu nome.";
+          if (obrigatorio) erros[campo] = t("Informe seu nome.");
         } else if (bruto.length > LIMITES_COLETA.nome) {
-          erros[campo] = "Nome muito longo: máximo de 120 caracteres.";
+          erros[campo] = t("Nome muito longo: máximo de 120 caracteres.");
         } else {
           contato.nome = bruto;
         }
@@ -372,7 +447,7 @@
   }
 
   function botaoPrimario(doc, texto) {
-    var botao = criar(doc, "button", null, texto);
+    var botao = criar(doc, "button", "botao", texto);
     botao.type = "button";
     estilo(botao, ESTILO_BOTAO);
     return botao;
@@ -381,7 +456,11 @@
   function horaLocal(em) {
     var data = em ? new Date(em) : new Date();
     if (isNaN(data.getTime())) return "";
-    return data.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    try {
+      return data.toLocaleTimeString(IDIOMA, { hour: "2-digit", minute: "2-digit" });
+    } catch (erro) {
+      return data.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    }
   }
 
   function criarLinha(doc, tipo, texto, hora) {
@@ -393,7 +472,6 @@
     linha.appendChild(p);
     if (hora) {
       var span = criar(doc, "span", "msg-hora", hora);
-      estilo(span, { fontSize: ".7rem", color: "#6b7280" });
       linha.appendChild(span);
     }
     return linha;
@@ -415,9 +493,9 @@
     var passo = criar(doc, "div", "passo", null);
     app.insertBefore(passo, rodape);
     // Fora do rodapé: o status (reconexão, erro de envio) precisa aparecer também no aviso e na coleta.
-    var status = criar(doc, "p", null, "");
+    var status = criar(doc, "p", "estado", "");
     status.setAttribute("role", "status");
-    estilo(status, { margin: "0 .8rem", fontSize: ".75rem", color: "#4b5563", minHeight: "0" });
+    estilo(status, { margin: "0 .8rem", fontSize: ".75rem", minHeight: "0" });
     app.insertBefore(status, passo);
 
     return {
@@ -507,6 +585,7 @@
     };
     var configLida = lerConfig(ui.configNo);
     var config = configLida || {};
+    definirIdioma(config);
     var chave = chaveDoCaminho(caminho);
     var recebidos = {};
     var respostasRapidasMostradas = false;
@@ -522,7 +601,7 @@
       var container = criar(doc, "div", null, null);
       estilo(container, { display: "flex", flexDirection: "column", gap: ".4rem", margin: ".8rem 0" });
       lista.forEach(function (texto) {
-        var btn = criar(doc, "button", null, texto);
+        var btn = criar(doc, "button", "botao", texto);
         btn.type = "button";
         estilo(btn, ESTILO_BOTAO);
         btn.addEventListener("click", function () {
@@ -561,7 +640,7 @@
     }
 
     function setReconectando(ligado) {
-      mostrarStatus(ligado ? "Reconectando…" : "");
+      mostrarStatus(ligado ? t("Reconectando…") : "");
     }
 
     function atualizarControles() {
@@ -612,7 +691,8 @@
 
     function mostrarPasso(comAviso) {
       ui.passo.textContent = "";
-      estilo(ui.passo, { display: "block", padding: ".8rem", borderTop: "1px solid #e5e7eb" });
+      // Mesma margem do cabeçalho (1rem), para o botão não colar na borda de baixo.
+      estilo(ui.passo, { display: "block", padding: "1rem" });
       if (comAviso) ui.passo.appendChild(ui.aviso);
     }
 
@@ -620,9 +700,9 @@
       if (estado.encerrado) return;
       estado.encerrado = true;
       mostrarPasso(false);
-      var aviso = criar(doc, "p", null, "Chat indisponível");
+      var aviso = criar(doc, "p", "estado", t("Chat indisponível"));
       aviso.setAttribute("role", "status");
-      estilo(aviso, { margin: "0", color: "#4b5563" });
+      estilo(aviso, { margin: "0" });
       ui.passo.appendChild(aviso);
       estilo(ui.rodape, { display: "none" });
     }
@@ -639,18 +719,19 @@
       var nome =
         typeof controlador.razaoSocial === "string" && controlador.razaoSocial !== ""
           ? controlador.razaoSocial
-          : (ui.marca && ui.marca.textContent) || "o responsável por este site";
+          : (ui.marca && ui.marca.textContent) || t("o responsável por este site");
       aviso.appendChild(
         doc.createTextNode(
-          "Ao enviar a primeira mensagem, você concorda com o tratamento dos seus dados por ",
+          t("Ao enviar a primeira mensagem, você concorda com o tratamento dos seus dados por") + " ",
         ),
       );
       aviso.appendChild(criar(doc, "strong", null, nome));
-      aviso.appendChild(doc.createTextNode("."));
+      // "Exemplo, Lda." já termina a frase: sem isto, a janela escrevia "Lda..".
+      if (nome.charAt(nome.length - 1) !== ".") aviso.appendChild(doc.createTextNode("."));
       var politica = controlador.politicaUrl;
       if (typeof politica === "string" && POLITICA_HTTP.test(politica)) {
         aviso.appendChild(doc.createTextNode(" "));
-        var link = criar(doc, "a", null, "Política de privacidade");
+        var link = criar(doc, "a", null, t("Política de privacidade"));
         link.setAttribute("href", politica);
         link.setAttribute("target", "_blank");
         link.setAttribute("rel", "noopener noreferrer");
@@ -668,13 +749,39 @@
     function telaAceite() {
       estilo(ui.rodape, { display: "none" });
       mostrarPasso(true);
-      var botao = botaoPrimario(doc, "Aceitar e continuar");
+      var botao = botaoPrimario(doc, t("Aceitar e continuar"));
       botao.addEventListener("click", function () {
         if (temCamposDeColeta()) telaColeta();
         else telaConversa();
       });
       ui.passo.appendChild(botao);
       botao.focus();
+    }
+
+    /** O telefone do Brasil: +55 à vista, exemplo no campo, máscara e a saída para outro país. */
+    function montarTelefoneBR(bloco, entrada, id) {
+      var linha = criar(doc, "div", "telefone", null);
+      var ddi = criar(doc, "span", "ddi", "+55");
+      var dica = criar(
+        doc,
+        "span",
+        "dica",
+        t("Com DDD. De outro país? Comece com + e o código do país."),
+      );
+      ddi.setAttribute("aria-hidden", "true");
+      dica.id = id + "-dica";
+      entrada.placeholder = "(11) 99999-9999";
+      entrada.setAttribute("aria-describedby", dica.id + " " + id + "-erro");
+      function atualizar() {
+        aplicarMascara(entrada);
+        ddi.hidden = entrada.value.trim().charAt(0) === "+";
+      }
+      entrada.addEventListener("input", atualizar);
+      atualizar();
+      linha.appendChild(ddi);
+      linha.appendChild(entrada);
+      bloco.appendChild(linha);
+      bloco.appendChild(dica);
     }
 
     /* Passo 2: coleta, só com os campos que não estão ocultos. */
@@ -698,7 +805,7 @@
           doc,
           "label",
           null,
-          ROTULOS[campo] + (modo === "obrigatorio" ? " (obrigatório)" : ""),
+          rotuloDoCampo(campo) + (modo === "obrigatorio" ? " " + t("(obrigatório)") : ""),
         );
         rotulo.setAttribute("for", id);
         var entrada = criar(doc, "input", null, null);
@@ -709,21 +816,24 @@
         entrada.maxLength = LIMITES_COLETA[campo];
         entrada.value = typeof anteriores[campo] === "string" ? anteriores[campo] : "";
         if (modo === "obrigatorio") entrada.setAttribute("aria-required", "true");
-        var erro = criar(doc, "span", null, "");
+        var erro = criar(doc, "span", "erro", "");
         erro.id = id + "-erro";
         erro.setAttribute("role", "alert");
         entrada.setAttribute("aria-describedby", erro.id);
-        estilo(erro, { color: "#b91c1c", fontSize: ".75rem" });
         entradas[campo] = entrada;
         erros[campo] = erro;
         var bloco = criar(doc, "div", null, null);
         bloco.appendChild(rotulo);
-        bloco.appendChild(entrada);
+        if (campo === "telefone" && config.paisDoTelefone === "BR") {
+          montarTelefoneBR(bloco, entrada, id);
+        } else {
+          bloco.appendChild(entrada);
+        }
         bloco.appendChild(erro);
         formulario.appendChild(bloco);
       });
 
-      var continuar = botaoPrimario(doc, "Continuar");
+      var continuar = botaoPrimario(doc, t("Continuar"));
       continuar.type = "submit";
       formulario.appendChild(continuar);
 
@@ -734,10 +844,12 @@
           valores[campo] = entradas[campo].value;
         });
         estado.valoresColeta = valores;
-        var resultado = validarColeta(valores, config.coleta);
+        var resultado = validarColeta(valores, config.coleta, config.paisDoTelefone);
         var primeiroComErro = null;
         campos.forEach(function (campo) {
           erros[campo].textContent = resultado.erros[campo] || "";
+          if (resultado.erros[campo]) entradas[campo].setAttribute("aria-invalid", "true");
+          else entradas[campo].removeAttribute("aria-invalid");
           if (resultado.erros[campo] && primeiroComErro === null) primeiroComErro = entradas[campo];
         });
         if (!resultado.ok) {
@@ -786,7 +898,9 @@
       var at = estado.atendimento;
       if (!at || at.estado !== "sem_agente" || estado.avisoSemAgenteMostrado) return;
       estado.avisoSemAgenteMostrado = true;
-      adicionarLinha(criarLinha(doc, "atendente", AVISO_SEM_AGENTE, ""));
+      adicionarLinha(
+        criarLinha(doc, "atendente", t("Recebemos sua mensagem. Nossa equipe responde por aqui."), ""),
+      );
     }
 
     /** 422 na primeira mensagem: volta à coleta com o que foi digitado, ou ao aviso se não há campos. */
@@ -798,7 +912,7 @@
     function criarLinhaDoVisitante(m) {
       var linha = criarLinha(doc, "visitante", m.texto, horaLocal(null));
       var estadoEl = criar(doc, "span", "msg-estado", null);
-      estilo(estadoEl, { display: "block", fontSize: ".7rem", textAlign: "right", marginTop: ".2rem" });
+      estilo(estadoEl, { display: "block", textAlign: "right", marginTop: ".2rem" });
       estadoEl.addEventListener("click", function () {
         if (m.estado === "falhou") enviarMensagem(m);
       });
@@ -818,18 +932,15 @@
       var falhou = m.estado === "falhou";
       m.estadoEl.textContent =
         m.estado === "enviada"
-          ? "enviada"
+          ? t("enviada")
           : falhou
-            ? "não enviada — tentar de novo"
-            : "enviando";
+            ? t("não enviada — tentar de novo")
+            : t("enviando");
       m.estadoEl.tabIndex = falhou ? 0 : -1;
       if (falhou) m.estadoEl.setAttribute("role", "button");
       else m.estadoEl.removeAttribute("role");
-      estilo(m.estadoEl, {
-        color: falhou ? "#b91c1c" : "#6b7280",
-        cursor: falhou ? "pointer" : "default",
-        textDecoration: falhou ? "underline" : "none",
-      });
+      m.estadoEl.className = falhou ? "msg-estado msg-falhou" : "msg-estado";
+      estilo(m.estadoEl, { cursor: falhou ? "pointer" : "default" });
     }
 
     function enviarMensagem(m) {
@@ -881,12 +992,12 @@
             // aceite de novo; o reenvio usa o mesmo mensagem_id (ultimaFalha).
             apagarFlagIniciada(armazenamento, chave);
             estado.primeiraEnviada = false;
-            mostrarStatus("Confira os dados e tente de novo.");
+            mostrarStatus(t("Confira os dados e tente de novo."));
             voltarParaPreenchimento();
             return;
           }
           if (r.status === 429) {
-            mostrarStatus("Muitas mensagens em pouco tempo. Vou tentar de novo em instantes.");
+            mostrarStatus(t("Muitas mensagens em pouco tempo. Vou tentar de novo em instantes."));
             agendar(function () {
               if (m.estado === "falhou") enviarMensagem(m);
             }, r.esperaMs);
@@ -894,8 +1005,8 @@
           }
           mostrarStatus(
             r.status === 422
-              ? "Confira os dados e tente de novo."
-              : "Não consegui enviar. Tente de novo.",
+              ? t("Confira os dados e tente de novo.")
+              : t("Não consegui enviar. Tente de novo."),
           );
         },
         function () {
@@ -904,7 +1015,7 @@
           m.estado = "falhou";
           atualizarEstado(m);
           estado.ultimaFalha = m;
-          mostrarStatus("Sem conexão. Tente de novo.");
+          mostrarStatus(t("Sem conexão. Tente de novo."));
         },
       );
     }
@@ -915,8 +1026,10 @@
       if (!resultado.ok) {
         mostrarStatus(
           resultado.motivo === "vazio"
-            ? "Digite uma mensagem para enviar."
-            : "A mensagem passou de " + LIMITE_TEXTO + " caracteres. Encurte o texto para enviar.",
+            ? t("Digite uma mensagem para enviar.")
+            : t("A mensagem passou de {limite} caracteres. Encurte o texto para enviar.", {
+                limite: LIMITE_TEXTO,
+              }),
         );
         return;
       }
@@ -1035,7 +1148,7 @@
 
     var fechar = criar(doc, "button", null, "×");
     fechar.type = "button";
-    fechar.setAttribute("aria-label", "Fechar chat");
+    fechar.setAttribute("aria-label", t("Fechar chat"));
     estilo(fechar, {
       marginLeft: "auto",
       background: "transparent",
@@ -1082,7 +1195,7 @@
     }
 
     mostrarPasso(false);
-    ui.passo.appendChild(criar(doc, "p", null, "Conectando…"));
+    ui.passo.appendChild(criar(doc, "p", null, t("Conectando…")));
 
     estado.token = lerTokenGuardado(armazenamento, chave);
     // Pula aviso e coleta só com a flag E com token: sem um dos dois, o aceite é pedido de novo.
@@ -1106,6 +1219,7 @@
       montarMensagem: montarMensagem,
       lerEventos: lerEventos,
       validarColeta: validarColeta,
+      mascararTelefoneBR: mascararTelefoneBR,
       normalizarContexto: normalizarContexto,
       iniciar: iniciar,
     };

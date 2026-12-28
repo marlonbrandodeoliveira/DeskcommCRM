@@ -383,7 +383,13 @@ describe("conferência atual dos recibos, sem repetir a gravação", () => {
     const escopo = { organizationId: org, contactId: contato };
     const linhaDoPool = { ...linha, starts_at: "2026-12-10T13:00:00+00:00" };
     const pool = (rows: unknown[]) => ({ query: vi.fn(async () => ({ rows })) });
-    const turno = { recibos: [], geracaoDaAgenda: 0, temEvidenciaComercial: true, agora };
+    const turno = {
+      recibos: [],
+      geracaoDaAgenda: 0,
+      todaEscritaComprovada: true,
+      temEvidenciaComercial: true,
+      agora,
+    };
 
     it("uma linha de outra organização ou contato não comprova, mesmo se a consulta a devolver", async () => {
       const r = await lerReservasConfirmadasDoContato(
@@ -419,6 +425,12 @@ describe("conferência atual dos recibos, sem repetir a gravação", () => {
           )
         ).parcial,
       ).toBe(false);
+    });
+
+    it("leitura persistida não devolve cancelado", async () => {
+      const db = pool([{ ...linhaDoPool, status: "cancelled" }]);
+      const r = await lerReservasConfirmadasDoContato(db as never, escopo, agora);
+      expect(r.evidencias).toEqual([]);
     });
 
     it("sem contato confiável não consulta", async () => {
@@ -465,21 +477,186 @@ describe("conferência atual dos recibos, sem repetir a gravação", () => {
       expect(db.query).not.toHaveBeenCalled();
     });
 
-    it("turno que tocou na agenda fica só com o recibo: leitura em voo não comprova", async () => {
+    it("escrita sem comprovante deixa o turno só com o recibo: leitura em voo não comprova", async () => {
       const db = pool([linhaDoPool]);
       const semRecibo = await lerAgendaDaRevisao(banco([]) as never, db as never, escopo, {
         ...turno,
         geracaoDaAgenda: 1,
+        todaEscritaComprovada: false,
       });
       expect(semRecibo.evidencias).toEqual([]);
       const comRecibo = await lerAgendaDaRevisao(banco([linha]) as never, db as never, escopo, {
         ...turno,
         recibos: [recibo],
         geracaoDaAgenda: 1,
+        todaEscritaComprovada: false,
       });
       expect(comRecibo.evidencias).toHaveLength(1);
       expect(db.query).not.toHaveBeenCalled();
     });
+
+    describe("com toda escrita do turno comprovada, a agenda gravada volta a valer", () => {
+      const nova = { ...linhaDoPool, id: "66666666-6666-4666-8666-666666666666" };
+      const cancelada = { ...recibo, status: "cancelled" as const, revision: 2 };
+      const linhaCancelada = { ...linha, status: "cancelled", revision: 2 };
+
+      it("marcar a nova e depois cancelar a antiga: as duas têm prova", async () => {
+        const efeitos = criarEfeitoDasEscrituras();
+        efeitos.registrarRecibosDeAgendamento(efeitos.iniciarAgendamento(), {
+          marcado: true,
+          compromisso: { ...recibo, id: nova.id },
+        });
+        efeitos.registrarRecibosDeAgendamento(efeitos.iniciarAgendamento(), {
+          cancelado: true,
+          compromisso: cancelada,
+        });
+        const r = await lerAgendaDaRevisao(
+          banco([linhaCancelada]) as never,
+          pool([nova]) as never,
+          escopo,
+          {
+            ...turno,
+            recibos: efeitos.recibosDeAgendamento(),
+            geracaoDaAgenda: efeitos.geracaoDeAgendamento(),
+            todaEscritaComprovada: efeitos.todaEscritaDaAgendaComprovada(),
+          },
+        );
+        expect(r.evidencias.map((e) => [e.id, e.status])).toEqual([
+          [recibo.id, "cancelled"],
+          [nova.id, "confirmed"],
+        ]);
+      });
+
+      it("a reserva recém-marcada não se repete, e a outra consulta do contato aparece", async () => {
+        const r = await lerAgendaDaRevisao(
+          banco([linha]) as never,
+          pool([linhaDoPool, nova]) as never,
+          escopo,
+          { ...turno, recibos: [recibo], geracaoDaAgenda: 1 },
+        );
+        expect(r.evidencias.map((e) => e.id)).toEqual([recibo.id, nova.id]);
+        expect(r.parcial).toBe(false);
+      });
+
+      it("falha ao ler a agenda gravada conserva o recibo e avisa que a lista é parcial", async () => {
+        const db = { query: vi.fn(async () => Promise.reject(new Error("falha sintética"))) };
+        const r = await lerAgendaDaRevisao(banco([linha]) as never, db as never, escopo, {
+          ...turno,
+          recibos: [recibo],
+          geracaoDaAgenda: 1,
+        });
+        expect(r.evidencias.map((e) => e.id)).toEqual([recibo.id]);
+        expect(r.parcial).toBe(true);
+      });
+
+      it("o teto vale para a soma, e o recibo do turno fica", async () => {
+        const muitas = Array.from({ length: MAXIMO_DE_RESERVAS_NA_REVISAO }, (_, i) => ({
+          ...linhaDoPool,
+          id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+        }));
+        const r = await lerAgendaDaRevisao(banco([linha]) as never, pool(muitas) as never, escopo, {
+          ...turno,
+          recibos: [recibo],
+          geracaoDaAgenda: 1,
+        });
+        expect(r.evidencias).toHaveLength(MAXIMO_DE_RESERVAS_NA_REVISAO);
+        expect(r.evidencias[0]?.id).toBe(recibo.id);
+        expect(r.parcial).toBe(true);
+      });
+    });
+  });
+
+  it("cancelado confere", async () => {
+    const cancelado: ReciboDeAgendamento = { ...recibo, status: "cancelled", revision: 2 };
+    const db = banco([{ ...linha, ...cancelado, status: "cancelled" }]);
+    const evidencias = await conferirRecibosDeAgendamento(db as never, { organizationId: org, contactId: contato }, [cancelado]);
+    expect(evidencias).toHaveLength(1);
+    expect(evidencias[0]?.status).toBe("cancelled");
+  });
+
+  it("status divergente → vazio", async () => {
+    const cancelado: ReciboDeAgendamento = { ...recibo, status: "cancelled", revision: 2 };
+    // recibo cancelado, linha confirmed
+    const db1 = banco([{ ...linha, status: "confirmed", revision: 2 }]);
+    expect(await conferirRecibosDeAgendamento(db1 as never, { organizationId: org, contactId: contato }, [cancelado])).toEqual([]);
+    // recibo confirmado, linha cancelled
+    const db2 = banco([{ ...linha, status: "cancelled", revision: 2 }]);
+    expect(await conferirRecibosDeAgendamento(db2 as never, { organizationId: org, contactId: contato }, [{ ...recibo, revision: 2 }])).toEqual([]);
+  });
+
+  it("cancelado com aprovação humana pendente confere", async () => {
+    const cancelado: ReciboDeAgendamento = { ...recibo, status: "cancelled", revision: 2 };
+    const db = banco([{ ...linha, ...cancelado, status: "cancelled", service_requires_confirmation: true, service_confirmed_by_user_id: null, service_confirmed_at: null }]);
+    const evidencias = await conferirRecibosDeAgendamento(db as never, { organizationId: org, contactId: contato }, [cancelado]);
+    expect(evidencias).toHaveLength(1);
+    expect(evidencias[0]?.status).toBe("cancelled");
+  });
+
+  it("troca com os dois confere", async () => {
+    const idCancel = "12121212-1212-4212-8212-121212121212";
+    const cancelado: ReciboDeAgendamento = { id: idCancel, status: "cancelled", revision: 2, starts_at: "2026-12-10T13:00:00Z", ends_at: "2026-12-10T13:30:00Z" };
+    const confirmado: ReciboDeAgendamento = { ...recibo };
+    const db = banco([
+      { ...linha, ...cancelado, id: idCancel, status: "cancelled" },
+      { ...linha, ...confirmado, status: "confirmed" },
+    ]);
+    const evidencias = await conferirRecibosDeAgendamento(db as never, { organizationId: org, contactId: contato }, [cancelado, confirmado]);
+    expect(evidencias).toHaveLength(2);
+    expect(evidencias.some((e) => e.status === "cancelled" && e.id === idCancel)).toBe(true);
+    expect(evidencias.some((e) => e.status === "confirmed" && e.id === recibo.id)).toBe(true);
+  });
+
+  it("cancelado que não confere sai da lista sem derrubar os demais; confirmado segue tudo-ou-nada entre eles", async () => {
+    const idC1 = "12121212-1212-4212-8212-121212121212";
+    const idC2 = "13131313-1313-4313-8313-131313131313";
+    const idConf = "14141414-1414-4414-8414-141414141414";
+    const idConf2 = "15151515-1515-4515-8515-151515151515";
+    const cancelado1: ReciboDeAgendamento = { id: idC1, status: "cancelled", revision: 2, starts_at: "2026-12-10T13:00:00Z", ends_at: "2026-12-10T13:30:00Z" };
+    const cancelado2: ReciboDeAgendamento = { id: idC2, status: "cancelled", revision: 2, starts_at: "2026-12-10T13:00:00Z", ends_at: "2026-12-10T13:30:00Z" };
+    const confirmado: ReciboDeAgendamento = { id: idConf, status: "confirmed", revision: 1, starts_at: "2026-12-10T13:00:00Z", ends_at: "2026-12-10T13:30:00Z" };
+    const confirmado2: ReciboDeAgendamento = { id: idConf2, status: "confirmed", revision: 1, starts_at: "2026-12-10T13:00:00Z", ends_at: "2026-12-10T13:30:00Z" };
+    const linhaBase = { ...linha, organization_id: org, contact_id: contato, event_type_id: tipo, status: "x" };
+
+    // cancelado2 sem linha no banco: sai; cancelado1 válido fica. data.length(1) < recibos(2) não derruba.
+    const dbSemLinha = banco([{ ...linhaBase, ...cancelado1, status: "cancelled" }]);
+    const r1 = await conferirRecibosDeAgendamento(dbSemLinha as never, { organizationId: org, contactId: contato }, [cancelado1, cancelado2]);
+    expect(r1.map((e) => e.id)).toEqual([idC1]);
+
+    // cancelado com revisão divergente sai; o outro cancelado válido fica.
+    const dbRev = banco([
+      { ...linhaBase, ...cancelado1, status: "cancelled" },
+      { ...linhaBase, ...cancelado2, status: "cancelled", revision: 99 },
+    ]);
+    const r2 = await conferirRecibosDeAgendamento(dbRev as never, { organizationId: org, contactId: contato }, [cancelado1, cancelado2]);
+    expect(r2.map((e) => e.id)).toEqual([idC1]);
+
+    // confirmado que falha não derruba cancelado válido.
+    const dbConfFalha = banco([
+      { ...linhaBase, ...cancelado1, status: "cancelled" },
+      { ...linhaBase, ...confirmado, status: "cancelled" }, // status divergente p/ confirmado
+    ]);
+    const r3 = await conferirRecibosDeAgendamento(dbConfFalha as never, { organizationId: org, contactId: contato }, [confirmado, cancelado1]);
+    expect(r3.map((e) => e.id)).toEqual([idC1]);
+
+    // confirmados são tudo-ou-nada ENTRE ELES; cancelado válido permanece.
+    const dbConfAllOrNothing = banco([
+      { ...linhaBase, ...cancelado1, status: "cancelled" },
+      { ...linhaBase, ...confirmado, status: "confirmed" },
+      { ...linhaBase, ...confirmado2, status: "confirmed", revision: 99 },
+    ]);
+    const r4 = await conferirRecibosDeAgendamento(dbConfAllOrNothing as never, { organizationId: org, contactId: contato }, [confirmado, confirmado2, cancelado1]);
+    expect(r4.some((e) => e.status === "confirmed")).toBe(false);
+    expect(r4.map((e) => e.id)).toEqual([idC1]);
+
+    // ordem da evidência devolvida = ordem dos recibos recebidos.
+    const dbOrdem = banco([
+      { ...linhaBase, ...cancelado1, status: "cancelled" },
+      { ...linhaBase, ...confirmado, status: "confirmed" },
+    ]);
+    const r5 = await conferirRecibosDeAgendamento(dbOrdem as never, { organizationId: org, contactId: contato }, [cancelado1, confirmado]);
+    expect(r5.map((e) => e.id)).toEqual([idC1, idConf]);
+    const r6 = await conferirRecibosDeAgendamento(dbOrdem as never, { organizationId: org, contactId: contato }, [confirmado, cancelado1]);
+    expect(r6.map((e) => e.id)).toEqual([idConf, idC1]);
   });
 
   it("o mesmo texto recebe nova revisão depois do booking e de alteração/erro na agenda", async () => {

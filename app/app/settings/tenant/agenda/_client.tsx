@@ -1,8 +1,10 @@
 "use client";
 import { TituloDaAgenda } from "@/components/agenda/TituloDaAgenda";
 import { AgendasConectadas } from "@/components/agenda/AgendasConectadas";
+import { AgendasDoOutlook } from "@/components/agenda/AgendasDoOutlook";
 import { PrazosDePresenca } from "@/components/agenda/PrazosDePresenca";
 import { AgendaDosColegas } from "@/components/agenda/AgendaDosColegas";
+import type { RegraDosColegasNaAgenda } from "@/lib/agenda/colegas-na-agenda";
 import { MeetComAcessoAberto } from "@/components/agenda/MeetComAcessoAberto";
 import { ClientePelaAgenda } from "@/components/agenda/ClientePelaAgenda";
 import { DiasBloqueados } from "@/components/agenda/DiasBloqueados";
@@ -41,6 +43,7 @@ export interface TipoRow {
   description: string | null;
   category: string;
   duration_minutes: number;
+  slot_interval_minutes?: number | null;
   location_kind: string;
   location_details: string | null;
   default_owner_user_id: string | null;
@@ -56,6 +59,10 @@ export interface TipoRow {
   reminder_extra_offsets_minutes: number[] | null;
   reminder_body: string | null;
   reminder_bodies: Record<string, string> | null;
+  /** Texto da entrega do link do Meet. null = a frase de fábrica (#5062). */
+  meeting_delivery_body?: string | null;
+  /** Texto da remarcação do Meet. null = a frase de fábrica (#5062). */
+  meeting_rescheduled_body?: string | null;
   /** #5154: degraus (minutos) cujo aviso sai sem a linha do link. Vazio = todos levam. */
   reminder_sem_link_offsets_minutes?: number[] | null;
   default_price_cents: number | null;
@@ -105,6 +112,40 @@ const VAZIO: Rascunho = {
   location_kind: "in_person",
   default_owner_user_id: "",
 };
+
+function CampoDeIntervalo({ testId, valorInicial }: { testId: string; valorInicial?: number | null }) {
+  const t = useT();
+  const id = React.useId();
+  const ajudaId = `${id}-ajuda`;
+  // Keep the original interval when a server refresh updates the open form.
+  const [intervaloInicial] = React.useState(valorInicial ?? "");
+  return (
+    <div className="flex min-w-0 flex-col gap-1 text-xs text-text-muted">
+      <label htmlFor={id}>{t("Intervalo entre horários disponíveis (minutos)")}</label>
+      <input
+        id={id}
+        name="slot_interval_minutes"
+        type="number"
+        min={5}
+        max={1440}
+        defaultValue={intervaloInicial}
+        aria-describedby={ajudaId}
+        data-testid={testId}
+        className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
+      />
+      <span id={ajudaId}>{t("Deixe em branco para usar a duração do atendimento.")}</span>
+    </div>
+  );
+}
+
+function lerIntervaloAlterado(formulario: HTMLFormElement): number | null | undefined {
+  const campo = formulario.elements.namedItem("slot_interval_minutes");
+  if (!(campo instanceof HTMLInputElement)) return undefined;
+
+  const intervalo = campo.value === "" ? null : campo.valueAsNumber;
+  const inicial = campo.defaultValue === "" ? null : Number(campo.defaultValue);
+  return intervalo === inicial ? undefined : intervalo;
+}
 
 /**
  * O LEMBRETE DO COMPROMISSO — a lista que faltava.
@@ -216,7 +257,9 @@ function LembreteDoCompromisso({
    * a linha, e um interruptor ali não mudaria nada — por isso não aparece.
    */
   const temLinkDaReuniao =
-    tipo.location_kind === "google_meet" || tipo.location_kind === "video_link";
+    tipo.location_kind === "google_meet" ||
+    tipo.location_kind === "microsoft_teams" ||
+    tipo.location_kind === "video_link";
   const passos = cartoes.map((c) => ({
     minutes: minutosDe(c),
     body: c.body,
@@ -482,10 +525,13 @@ export function TiposDeAgendamentoClient({
   podeEditar,
   usuarioAtualId,
   podeConfigurarGoogle,
+  outlook,
   erroDeLeitura = null,
   clientePelaAgendaLigado,
   podeLigarClientePelaAgenda,
   colegasPodemMexerNaAgendaLigado,
+  regraDosColegas,
+  setoresDaOrg = [],
   podeMudarAgendaDosColegas,
   meetAbertoLigado,
   podeMudarMeetAberto,
@@ -501,6 +547,8 @@ export function TiposDeAgendamentoClient({
   podeEditar: boolean;
   usuarioAtualId: string;
   podeConfigurarGoogle: boolean;
+  /** Ausente = a instalação não tem Outlook e a pessoa não tem conta conectada. */
+  outlook?: { configurado: boolean };
   /** Mensagem do banco quando a consulta FALHOU. `null` = a consulta rodou. */
   erroDeLeitura?: string | null;
   /** `organizations.settings.crm.cliente_pela_agenda`, lido pela página. */
@@ -508,6 +556,10 @@ export function TiposDeAgendamentoClient({
   podeLigarClientePelaAgenda: boolean;
   /** `organizations.settings.colegas_podem_mexer_na_agenda` (migration 0343). */
   colegasPodemMexerNaAgendaLigado: boolean;
+  /** A regra inteira (#5304), já lida da organização pela página. */
+  regraDosColegas?: RegraDosColegasNaAgenda;
+  /** Setores de Equipe → Atendimento, para o modo por setor. */
+  setoresDaOrg?: Array<{ id: string; nome: string }>;
   podeMudarAgendaDosColegas: boolean;
   /** `organizations.settings.google_meet_acesso_aberto` (migration 0648, issue #2063). */
   meetAbertoLigado: boolean;
@@ -540,10 +592,11 @@ export function TiposDeAgendamentoClient({
    * transformaria "Definir depois" num controle decorativo, e deixar um tipo sem
    * dono continua sendo escolha legítima de quem opera.
    */
-  const [rascunho, setRascunho] = React.useState<Rascunho>(() => ({
+  const novoRascunho = (): Rascunho => ({
     ...VAZIO,
     default_owner_user_id: usuarioAtualId,
-  }));
+  });
+  const [rascunho, setRascunho] = React.useState(novoRascunho);
   const [salvando, setSalvando] = React.useState(false);
   const [editandoId, setEditandoId] = React.useState<string | null>(null);
   const [servicoId, setServicoId] = React.useState<string | null>(null);
@@ -575,12 +628,14 @@ export function TiposDeAgendamentoClient({
               className="grid gap-3 rounded-lg border border-border bg-surface p-4 sm:grid-cols-2"
               onSubmit={async (e) => {
                 e.preventDefault();
+                const intervalo = new FormData(e.currentTarget).get("slot_interval_minutes");
                 const feito = await comErro(
                   () =>
                     apiClient.post("/api/v1/agenda/tipos", {
                       name: rascunho.name.trim(),
                       category: rascunho.category,
                       duration_minutes: Number(rascunho.duration_minutes),
+                      ...(intervalo ? { slot_interval_minutes: Number(intervalo) } : {}),
                       location_kind: rascunho.location_kind,
                       ...(serviceDraft ? { service_draft: true } : {}),
                       ...(rascunho.default_owner_user_id
@@ -591,7 +646,8 @@ export function TiposDeAgendamentoClient({
                 );
                 if (feito) {
                   setCriando(false);
-                  setRascunho(VAZIO);
+                  setRascunho(novoRascunho());
+                  setServiceDraft(false);
                 }
               }}
             >
@@ -604,7 +660,7 @@ export function TiposDeAgendamentoClient({
                   value={rascunho.name}
                   onChange={(e) => setRascunho((r) => ({ ...r, name: e.target.value }))}
                   placeholder={t("Retorno")}
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 />
               </label>
               <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
@@ -613,7 +669,7 @@ export function TiposDeAgendamentoClient({
                   data-testid="novo-tipo-categoria"
                   value={rascunho.category}
                   onChange={(e) => setRascunho((r) => ({ ...r, category: e.target.value }))}
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 >
                   {CATEGORIAS.map((c) => (
                     <option key={c.valor} value={c.valor}>
@@ -633,16 +689,17 @@ export function TiposDeAgendamentoClient({
                   onChange={(e) =>
                     setRascunho((r) => ({ ...r, duration_minutes: Number(e.target.value) }))
                   }
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 />
               </label>
+              <CampoDeIntervalo testId="novo-tipo-intervalo" />
               <label className="flex flex-col gap-1 text-xs font-medium text-text-muted">
                 {t("Onde acontece")}
                 <select
                   data-testid="novo-tipo-local"
                   value={rascunho.location_kind}
                   onChange={(e) => setRascunho((r) => ({ ...r, location_kind: e.target.value }))}
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 >
                   {LOCAIS.map((l) => (
                     <option key={l.valor} value={l.valor}>
@@ -663,7 +720,7 @@ export function TiposDeAgendamentoClient({
                   onChange={(e) =>
                     setRascunho((r) => ({ ...r, default_owner_user_id: e.target.value }))
                   }
-                  className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text outline-hidden focus:border-border-strong"
+                  className="rounded-md border border-border-control bg-surface-elevated p-2 text-sm text-text"
                 >
                   <option value="">{t("Definir depois")}</option>
                   {pessoas.map((p) => (
@@ -853,6 +910,7 @@ export function TiposDeAgendamentoClient({
                 onSubmit={async (e) => {
                   e.preventDefault();
                   const dados = new FormData(e.currentTarget);
+                  const intervalo = lerIntervaloAlterado(e.currentTarget);
                   const feito = await comErro(
                     () =>
                       apiClient.patch("/api/v1/agenda/tipos", {
@@ -862,6 +920,7 @@ export function TiposDeAgendamentoClient({
                         duration_minutes: Number(
                           dados.get("duration_minutes") ?? tipo.duration_minutes,
                         ),
+                        ...(intervalo === undefined ? {} : { slot_interval_minutes: intervalo }),
                         // `|| null`, e NÃO omitir quando vazio.
                         //
                         // A tela oferece `<option value="">{t("Sem responsável")}</option>`
@@ -892,6 +951,14 @@ export function TiposDeAgendamentoClient({
                           return cents === null ? null : cents;
                         })(),
                         reminder_enabled: dados.get("reminder_enabled") === "on",
+                        // Vazio vira `null` para o tipo VOLTAR à frase de
+                        // fábrica — o mesmo contrato de `reminder_body`. Se o
+                        // campo sumisse do corpo, apagar o texto não teria
+                        // efeito e a tela mentiria.
+                        meeting_delivery_body:
+                          String(dados.get("meeting_delivery_body") ?? "").trim() || null,
+                        meeting_rescheduled_body:
+                          String(dados.get("meeting_rescheduled_body") ?? "").trim() || null,
                         levar_dados_do_negocio: dados.get("levar_dados_do_negocio") === "on",
                         // O campo desabilitado também não aparece, e omitir é o
                         // certo: desligar o aviso não pode apagar a lista que
@@ -988,6 +1055,9 @@ export function TiposDeAgendamentoClient({
                     </span>
                   </label>
                 </div>
+                <div className="sm:max-w-xs">
+                  <CampoDeIntervalo testId={`editar-intervalo-${tipo.id}`} valorInicial={tipo.slot_interval_minutes} />
+                </div>
                 {/* Doc 272 = B: desligado de fábrica. No Google todo convidado lê
                     a descrição — inclusive o cliente com e-mail na ficha. */}
                 <label className="flex items-start gap-2 border-t border-border pt-3 text-xs text-text-muted">
@@ -1005,6 +1075,44 @@ export function TiposDeAgendamentoClient({
                     </span>
                   </span>
                 </label>
+                {/* A mensagem que acompanha o link do Meet (#5062). Fica fora
+                    da grade de identidade de propósito: é texto ao CLIENTE,
+                    como os cartões de lembrete logo abaixo. */}
+                <div
+                  data-testid={`form-meet-${tipo.id}`}
+                  className="flex flex-col gap-3 border-t border-border pt-3"
+                >
+                  <span className="text-xs font-medium text-text">
+                    {t("Mensagem do link do Google Meet")}
+                  </span>
+                  <label className="flex flex-col gap-1 text-xs text-text-muted">
+                    {t("Quando o compromisso é marcado")}
+                    <textarea
+                      name="meeting_delivery_body"
+                      rows={2}
+                      defaultValue={tipo.meeting_delivery_body ?? ""}
+                      placeholder={t("Vazio = a mensagem padrão")}
+                      data-testid={`editar-meet-entrega-${tipo.id}`}
+                      className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-xs text-text-muted">
+                    {t("Quando o horário muda")}
+                    <textarea
+                      name="meeting_rescheduled_body"
+                      rows={2}
+                      defaultValue={tipo.meeting_rescheduled_body ?? ""}
+                      placeholder={t("Vazio = a mensagem padrão")}
+                      data-testid={`editar-meet-remarcacao-${tipo.id}`}
+                      className="rounded-md border border-border bg-surface-elevated p-2 text-sm text-text"
+                    />
+                  </label>
+                  <span className="text-[11px] text-text-muted">
+                    {t(
+                      "Vazio usa a mensagem padrão. Variáveis: {{data}}, {{hora}}, {{dia_da_semana}}, {{quando}}, {{link}}, {{fuso}}.",
+                    )}
+                  </span>
+                </div>
                 <LembreteDoCompromisso
                   tipo={tipo}
                   canais={canais}
@@ -1028,6 +1136,7 @@ export function TiposDeAgendamentoClient({
         ))}
       </ul>
       {podeConfigurarGoogle && <details className="rounded-lg border border-border bg-surface p-4"><summary className="cursor-pointer font-semibold">{t("Contas e calendários Google")}</summary><div className="mt-4"><AgendasConectadas /></div></details>}
+      {podeConfigurarGoogle && outlook && <details className="rounded-lg border border-border bg-surface p-4"><summary className="cursor-pointer font-semibold">{t("Contas e calendários do Outlook")}</summary><div className="mt-4"><AgendasDoOutlook configurado={outlook.configurado} /></div></details>}
       <details className="rounded-lg border border-border bg-surface p-4"><summary className="cursor-pointer font-semibold">{t("Regras gerais da agenda")}</summary><div className="mt-4 space-y-4">
         <TituloDaAgenda tituloInicial={tituloDaAgenda} podeEditar={podeEditar}/>
       <PrazosDePresenca podeEditar={podeEditar}/>
@@ -1041,10 +1150,12 @@ export function TiposDeAgendamentoClient({
           ela existe. */}
       <AgendaDosColegas
         ligadoInicial={colegasPodemMexerNaAgendaLigado}
+        regraInicial={regraDosColegas}
+        setoresDisponiveis={setoresDaOrg}
         podeMudar={podeMudarAgendaDosColegas}
       />
       <MeetComAcessoAberto ligadoInicial={meetAbertoLigado} podeMudar={podeMudarMeetAberto}/>
-      <DiasBloqueados podeEditar={podeEditar}/>
+      <DiasBloqueados podeEditar={podeEditar} usuarioAtualId={usuarioAtualId} pessoas={pessoas} />
       </div></details>
     </div>
   );

@@ -73,7 +73,8 @@ const CATEGORIAS = [
   "outro",
 ] as const;
 
-const LOCAIS = ["in_person", "phone", "whatsapp", "video_link", "google_meet"] as const;
+const LOCAIS = ["in_person", "phone", "whatsapp", "video_link", "google_meet", "microsoft_teams"] as const;
+const INTERVALO_INVALIDO = "Informe um intervalo entre 5 e 1440 minutos inteiros.";
 
 /**
  * Os limites são os MESMOS do CHECK do banco, e isso é deliberado.
@@ -87,6 +88,12 @@ export const camposDoTipo = {
   name: z.string().trim().min(2).max(80),
   category: z.enum(CATEGORIAS),
   duration_minutes: z.number().int().min(5).max(1440),
+  slot_interval_minutes: z
+    .number({ error: INTERVALO_INVALIDO })
+    .int({ error: INTERVALO_INVALIDO })
+    .min(5, { error: INTERVALO_INVALIDO })
+    .max(1440, { error: INTERVALO_INVALIDO })
+    .nullish(),
   location_kind: z.enum(LOCAIS),
   description: z.string().trim().max(500).nullish(),
   location_details: z.string().trim().max(300).nullish(),
@@ -260,6 +267,32 @@ export const alterarSchema = z.object(camposDoTipo).partial().extend({
     // Ordem e repetição são ruído de formulário, não escolha: some aqui uma vez.
     .transform((v) => [...new Set(v)].sort((a, b) => b - a))
     .optional(),
+  /**
+   * A MENSAGEM DO LINK DO MEET, por tipo de agendamento (#5062).
+   *
+   * Mesmo contrato de `reminder_body`: vazio vira `null`, e `null` é a frase de
+   * fábrica. Sem este caminho, a entrega do link era a única mensagem ao
+   * cliente que não dava para ajustar — quem atende "diagnóstico rápido"
+   * recebia "Sua reunião está marcada para" e contradizia o agente.
+   *
+   * `meeting_rescheduled_body` é a frase da remarcação. Repetir a de primeiro
+   * envio, com outra data, faz o cliente achar que o sistema errou.
+   *
+   * Mora só no PATCH pelo mesmo motivo de `reminder_body`: o tipo nasce com a
+   * frase de fábrica, e quem quer outra escreve depois. Variáveis:
+   * `{{data}}`, `{{hora}}`, `{{dia_da_semana}}`, `{{quando}}`, `{{link}}`,
+   * `{{fuso}}`.
+   */
+  meeting_delivery_body: z
+    .string()
+    .max(1000, { message: "A mensagem do link do Meet cabe em 1000 caracteres." })
+    .nullish()
+    .transform((v) => (v == null ? v : v.trim() === "" ? null : v.trim())),
+  meeting_rescheduled_body: z
+    .string()
+    .max(1000, { message: "A mensagem da remarcação cabe em 1000 caracteres." })
+    .nullish()
+    .transform((v) => (v == null ? v : v.trim() === "" ? null : v.trim())),
 });
 
 export const desativarSchema = z.object({ id: z.string().uuid() });

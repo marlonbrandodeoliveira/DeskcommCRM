@@ -29,6 +29,8 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import type { Actor } from "@/lib/api/handlers/types";
+import { COLUNAS_DA_MARCA, marcaPermite } from "@/lib/inbox/pessoal";
 import { logger } from "@/lib/logger";
 
 export type DonoDoCampo =
@@ -42,7 +44,10 @@ export type DonoDoCampo =
   | "retorno"
   /** `demandas.contact_id`. */
   | "demanda"
-  /** `crm_tasks.contact_id`. Tarefa sem contato não é do cliente do turno. */
+  /**
+   * `crm_tasks.contact_id` OU, quando ela só tem negócio, o contato do
+   * `lead_id` — tarefa presa ao negócio é caso real (#4595).
+   */
   | "tarefa"
   /** `agent_cases.conversation_id` → `conversations.contact_id`. */
   | "chamado"
@@ -64,6 +69,7 @@ export type DonoDoCampo =
 export const ESCOPO_DAS_ESCRITAS: Readonly<Record<string, Readonly<Record<string, DonoDoCampo>>>> = {
   // Amigo não usa escritaDelegadaAoContato. A ponte confere vínculos atuais;
   // o handler repete a autorização no domínio antes de acessar o provedor.
+  crm_feegow_marcar_consulta: { contact_id: "contato", connection_id: "configuracao" },
   crm_amigo_patient_create: { connection_id: "configuracao", contact_id: "contato", insurance_id: "recurso_amigo" },
   crm_amigo_patient_update: { connection_id: "configuracao", contact_id: "contato", patientId: "paciente_amigo", insurance_id: "recurso_amigo" },
   crm_amigo_link_patient: { connection_id: "configuracao", contact_id: "contato", patient_id: "selecao_amigo", lead_id: "negocio_do_contato" },
@@ -100,6 +106,11 @@ export const ESCOPO_DAS_ESCRITAS: Readonly<Record<string, Readonly<Record<string
   // que o material é da organização é o preparo
   // (`materialPertenceAOrganizacao`), com a linha lida por service role.
   crm_send_material: { conversation_id: "conversa", material_id: "configuracao" },
+  // #5836 — o upload que antecede o envio. Traz só a conversa (nome, mime e
+  // conteúdo do arquivo não são registro de cliente): a posse da conversa pela
+  // organização é conferida pela regra compartilhada, antes de qualquer byte ir
+  // para o storage.
+  crm_upload_conversation_media: { conversation_id: "conversa" },
   crm_request_human_handoff: { conversation_id: "conversa", target_user_id: "configuracao" },
   crm_resume_ai_attendance: { conversation_id: "conversa" },
   // #4517 — os quatro comandos de conversa. A conversa é o único identificador
@@ -107,7 +118,12 @@ export const ESCOPO_DAS_ESCRITAS: Readonly<Record<string, Readonly<Record<string
   // o silêncio do bot), nunca escrita no cadastro nem no negócio.
   crm_pause_ai: { conversation_id: "conversa" },
   crm_resume_ai: { conversation_id: "conversa" },
-  crm_close_conversation: { conversation_id: "conversa" },
+  crm_close_conversation: {
+    conversation_id: "conversa",
+    expected_last_inbound_message_id: "configuracao",
+    expected_assigned_to_user_id: "configuracao",
+    expected_sector_id: "configuracao",
+  },
   crm_reopen_conversation: { conversation_id: "conversa" },
   // #4517 — a ficha editada. `contact_id` é o próprio alvo da escrita.
   crm_update_contact: { contact_id: "contato" },
@@ -131,6 +147,10 @@ export const ESCOPO_DAS_ESCRITAS: Readonly<Record<string, Readonly<Record<string
     owner_agent_id: "configuracao",
   },
   crm_move_lead_stage: { lead_id: "negocio", to_stage_id: "configuracao" },
+  // #1506 F3 — o vínculo de PESSOA ao negócio. O `lead_id` é o negócio do
+  // turno; o `contact_id` é a pessoa (o dono `contato` exige que seja a do
+  // turno, e a checagem de organização do ALVO fica no módulo compartilhado).
+  crm_link_contact_to_lead: { lead_id: "negocio", contact_id: "contato" },
   crm_retomar_lead: { lead_id: "negocio", stage_id: "configuracao" },
   crm_close_demand: { lead_id: "negocio" },
   crm_propose_reactivation: { lead_id: "negocio" },
@@ -147,10 +167,21 @@ export const ESCOPO_DAS_ESCRITAS: Readonly<Record<string, Readonly<Record<string
   crm_schedule_followup: { lead_id: "negocio", contact_id: "contato" },
   crm_cancel_followup: { followup_id: "retorno" },
   crm_enroll_followup_flow: { contact_id: "contato", flow_id: "configuracao" },
-  // #4838 — a tarefa da equipe, no turno, só se prende ao cliente da conversa:
-  // o contato, o negócio dele (guardado por `negocioDaEscritaDoTurno`) e a
-  // demanda dele. Editar exige que a TAREFA seja desse contato.
-  crm_create_task: { contact_id: "contato", lead_id: "negocio", demanda_id: "demanda", assigned_to: "configuracao" },
+
+  // ---- tarefas ----
+  // #4838 (a main) + #4516 (nossa porta por token) dizem a MESMA coisa com
+  // palavras diferentes, e a união é a mais estrita: criar aceita contato,
+  // negócio e demanda, e o `assigned_to` é CONFIGURAÇÃO (não é registro de
+  // cliente). O `lead_id` ainda passa por `negocioDaEscritaDoTurno` em
+  // `tools.ts`. Editar e apagar recebem `task_id`: o dono é a própria
+  // tarefa, que pode estar presa ao contato OU só ao negócio dele (ver
+  // `case "tarefa"`).
+  crm_create_task: {
+    contact_id: "contato",
+    lead_id: "negocio",
+    demanda_id: "demanda",
+    assigned_to: "configuracao",
+  },
   crm_update_task: {
     task_id: "tarefa",
     contact_id: "contato",
@@ -158,14 +189,18 @@ export const ESCOPO_DAS_ESCRITAS: Readonly<Record<string, Readonly<Record<string
     demanda_id: "demanda",
     assigned_to: "configuracao",
   },
+  crm_delete_task: { task_id: "tarefa" },
 
   // ---- sem registro de cliente ----
   crm_save_org_memory: {},
+  // #5900 — cadastra contato NOVO: não recebe id de registro nenhum, e a própria
+  // ferramenta recusa no turno (`fora_da_conversa`) — cadastrar ali é cadastrar terceiro.
+  crm_create_contact: {},
 };
 
 export type VereditoDaEscrita =
   | { permitido: true }
-  | { permitido: false; motivo: "fora_da_conversa" | "indisponivel" | "escrita_sem_escopo_do_turno"; mensagem: string };
+  | { permitido: false; motivo: "fora_da_conversa" | "conversa_nao_encontrada" | "indisponivel" | "escrita_sem_escopo_do_turno"; mensagem: string };
 
 const FORA_DA_CONVERSA = {
   permitido: false,
@@ -223,8 +258,6 @@ async function campoEhDoContato(
       return existeDoContato(supabase, "calendar_appointments", organizationId, contato, id);
     case "demanda":
       return existeDoContato(supabase, "demandas", organizationId, contato, id);
-    case "tarefa":
-      return existeDoContato(supabase, "crm_tasks", organizationId, contato, id);
     case "retorno":
       return existeDoContato(supabase, "cron_jobs", organizationId, contato, id, {
         kind: "at",
@@ -232,7 +265,7 @@ async function campoEhDoContato(
       });
     case "chamado": {
       // Duas consultas sempre, exista o caso ou não: a do recorte de
-      // `casosVisiveisNoTurno` (escalacao.ts) e a do caso dentro dele.
+      // `casosVisiveis` (escalacao.ts) e a do caso dentro dele.
       const conversas = await supabase
         .from("conversations")
         .select("id")
@@ -261,6 +294,27 @@ async function campoEhDoContato(
         default:
           return false;
       }
+    case "tarefa": {
+      // `crm_tasks.contact_id` é NULO quando a tarefa nasceu presa só a um
+      // negócio (ou avulsa). Ler as duas colunas e decidir em memória evita a
+      // recusa injusta de uma tarefa legítima do MESMO cliente vinculada pelo
+      // lead — e continua fechando na dúvida: sem contato nem lead, não é do
+      // turno.
+      const { data, error } = await supabase
+        .from("crm_tasks")
+        .select("contact_id, lead_id")
+        .eq("organization_id", organizationId)
+        .eq("id", id)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      const linha = data as { contact_id: string | null; lead_id: string | null } | null;
+      if (!linha) return false;
+      if (linha.contact_id) return linha.contact_id.toLowerCase() === contato.toLowerCase();
+      if (linha.lead_id) {
+        return existeDoContato(supabase, "crm_leads", organizationId, contato, linha.lead_id);
+      }
+      return false;
+    }
   }
 }
 
@@ -347,6 +401,67 @@ export async function escritaCabeNoTurno(
       motivo: "indisponivel",
       mensagem: "não consegui conferir o registro desta conversa agora; tente de novo.",
     };
+  }
+  return { permitido: true };
+}
+
+const CONVERSA_NAO_ENCONTRADA = {
+  permitido: false,
+  motivo: "conversa_nao_encontrada",
+  mensagem: "não existe conversa ou caso com este id ao seu alcance; confira o id.",
+} as const;
+
+/** Uma linha por id, na organização. Falha de leitura lança: não é "não existe". */
+async function linhaPorId(supabase: SupabaseClient, tabela: string, colunas: string, organizationId: string, id: string) {
+  const { data, error } = await supabase
+    .from(tabela)
+    .select(colunas)
+    .eq("organization_id", organizationId)
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data as Record<string, unknown> | null;
+}
+
+/**
+ * A escrita FORA de um turno: a integração por token (`lib/mcp/server.ts`) e o agente
+ * sem contato de turno (a ponte). O alcance é a organização, e a conversa de contato
+ * pessoal é só de quem o marcou (`marcaPermite`) — a régua das rotas de conversa e de
+ * caso (`lib/inbox/conversa-ao-alcance.ts`).
+ *
+ * Confere os campos que a tabela acima declara `conversa`, `chamado` ou, com
+ * `target_kind` de conversa, `alvo_de_tag`. Inexistente e fora do alcance têm a mesma
+ * recusa. Ferramenta fora da tabela não traz conversa do CRM: segue.
+ */
+export async function escritaAlcancaAConversa(
+  supabase: SupabaseClient,
+  organizationId: string,
+  actor: Actor,
+  ferramenta: string,
+  args: Record<string, unknown>,
+): Promise<VereditoDaEscrita> {
+  const campos = Object.hasOwn(ESCOPO_DAS_ESCRITAS, ferramenta) ? ESCOPO_DAS_ESCRITAS[ferramenta]! : {};
+  try {
+    for (const [campo, dono] of Object.entries(campos)) {
+      const valor = args[campo];
+      const daConversa = dono === "conversa" || (dono === "alvo_de_tag" && args.target_kind === "conversation");
+      if (typeof valor !== "string" || !(daConversa || dono === "chamado")) continue;
+      const conversationId = daConversa
+        ? valor
+        : (await linhaPorId(supabase, "agent_cases", "conversation_id", organizationId, valor))?.conversation_id;
+      const conversa =
+        typeof conversationId === "string"
+          ? await linhaPorId(supabase, "conversations", `id, ${COLUNAS_DA_MARCA}`, organizationId, conversationId)
+          : null;
+      if (!conversa || !marcaPermite(actor, conversa)) return CONVERSA_NAO_ENCONTRADA;
+    }
+  } catch (err) {
+    logger.warn("alcance da conversa na escrita: consulta falhou", {
+      tool: ferramenta,
+      organization_id: organizationId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { permitido: false, motivo: "indisponivel", mensagem: "não consegui conferir a conversa agora; tente de novo." };
   }
   return { permitido: true };
 }

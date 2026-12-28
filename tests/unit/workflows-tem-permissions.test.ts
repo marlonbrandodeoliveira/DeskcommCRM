@@ -54,10 +54,6 @@ const DIR = join(process.cwd(), ".github/workflows");
 const ESCRITA_JUSTIFICADA: Record<string, string> = {
   "publish-image.yml::packages: write":
     "publica a imagem do app no GHCR — é o artefato que o self-hoster instala",
-  "sync-deskcomm-upstream.yml::contents: write":
-    "incorpora releases oficiais na main do fork por merge comum, sem forçar o push",
-  "sync-deskcomm-upstream.yml::actions: write":
-    "solicita a publicação da imagem se o push do token do workflow não iniciou o build",
   "vigia-de-colisao.yml::pull-requests: write":
     "comenta e rotula o PR cujo número de migration foi tomado depois de ele ficar verde; " +
     "é o mínimo que escreve (um comentário editado por PR + o rótulo), o workflow não roda " +
@@ -65,6 +61,12 @@ const ESCRITA_JUSTIFICADA: Record<string, string> = {
   "acolhida.yml::pull-requests: write":
     "comenta a acolhida no PR de fork; é o ÚNICO escopo do workflow (o bloco zera o resto), " +
     "e o job não faz checkout nem usa action nenhuma — ver tests/unit/acolhida-nao-toca-no-fork.test.ts",
+  "agradecimento.yml::pull-requests: write":
+    "comenta o agradecimento no primeiro PR mesclado de cada pessoa; roda por cron o script da main, " +
+    "nunca código de PR — ver tests/unit/agradecimento-no-merge.test.ts",
+  "agradecimento.yml::issues: write":
+    "comenta o agradecimento na primeira issue resolvida de cada pessoa (comentar em issue, e não em PR, " +
+    "pede este escopo); mesmo script, mesma âncora, um comentário por pessoa — ver o mesmo teste",
 };
 
 interface Workflow {

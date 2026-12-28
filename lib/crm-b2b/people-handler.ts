@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import { existeNaOrganizacao } from "@/lib/api/token-operacao";
 import { ApiError } from "@/lib/api/types";
 import type { HandlerCtx } from "@/lib/api/handlers/types";
 import { audit } from "@/lib/audit";
@@ -30,25 +31,55 @@ function err(
 export async function listPeopleHandler(
   supabase: SB,
   ctx: HandlerCtx,
-  opts: { search?: string; limit?: number } = {},
+  opts: {
+    search?: string;
+    limit?: number;
+    pagina?: { page: number; order_by: string; order_dir: "asc" | "desc" };
+  } = {},
 ) {
   const limit = Math.min(opts.limit ?? 50, 100);
   let q = supabase
     .from("people")
-    .select(SELECT)
-    .eq("organization_id", ctx.organization_id)
-    .order("updated_at", { ascending: false })
-    .limit(limit);
+    .select(SELECT, opts.pagina ? { count: "exact" } : undefined)
+    .eq("organization_id", ctx.organization_id);
+  if (opts.pagina) {
+    const inicio = (opts.pagina.page - 1) * limit;
+    q = q
+      .order(opts.pagina.order_by, {
+        ascending: opts.pagina.order_dir === "asc",
+        nullsFirst: false,
+      })
+      .order("id", { ascending: true })
+      .range(inicio, inicio + limit - 1);
+  } else {
+    q = q.order("updated_at", { ascending: false }).limit(limit);
+  }
 
   if (opts.search?.trim()) {
     const s = `%${opts.search.trim()}%`;
     q = q.or(`full_name.ilike.${s},email.ilike.${s}`);
   }
 
-  const { data, error } = await q;
+  const { data, error, count } = await q;
+  if (opts.pagina && error?.code === "PGRST103") {
+    let contagem = supabase
+      .from("people")
+      .select("id", { count: "exact", head: true })
+      .eq("organization_id", ctx.organization_id);
+    if (opts.search?.trim()) {
+      const s = `%${opts.search.trim()}%`;
+      contagem = contagem.or(`full_name.ilike.${s},email.ilike.${s}`);
+    }
+    const { count: total, error: falha } = await contagem;
+    if (falha || total === null)
+      err(ctx, 500, "internal_error", falha?.message ?? "Falha ao contar registros.");
+    return { people: [], total };
+  }
   if (error) err(ctx, 500, "internal_error", error.message);
-  const people = (data ?? []) as Array<Record<string, unknown> & { id: string; email: string | null }>;
-  if (people.length === 0) return { people };
+  const people = (data ?? []) as Array<
+    Record<string, unknown> & { id: string; email: string | null }
+  >;
+  if (people.length === 0) return { people, total: opts.pagina ? (count ?? 0) : undefined };
 
   // Os e-mails da pessoa são o da ficha E os dos contatos ligados a ela
   // (issue #3198): quem só tem e-mail no contato aparecia com "—" na lista.
@@ -69,6 +100,7 @@ export async function listPeopleHandler(
     porPessoa.set(c.person_id, [...(porPessoa.get(c.person_id) ?? []), c.email]);
   }
   return {
+    total: opts.pagina ? (count ?? 0) : undefined,
     people: people.map((p) => {
       const vistos = new Set<string>();
       const emails = [p.email, ...(porPessoa.get(p.id) ?? [])].filter((e): e is string => {
@@ -293,6 +325,18 @@ export async function patchCompanyPersonHandler(
   raw: unknown,
 ) {
   const body = companyPersonPatchSchema.parse(raw);
+  if (ctx.actor.type !== "user") {
+    // O cliente do token não traz a pessoa de contato pessoal: o vínculo dela responde como inexistente.
+    const { data: vinculo, error: falha } = await supabase
+      .from("company_people")
+      .select("person_id")
+      .eq("organization_id", ctx.organization_id)
+      .eq("id", id)
+      .maybeSingle();
+    if (falha) err(ctx, 500, "internal_error", falha.message);
+    if (!vinculo || !(await existeNaOrganizacao(supabase, "people", ctx.organization_id, vinculo.person_id)))
+      err(ctx, 404, "not_found", "Vínculo não encontrado.");
+  }
   const { data, error } = await supabase
     .from("company_people")
     .update(body)
@@ -359,8 +403,8 @@ export async function linkContactToPersonHandler(
 
 /**
  * Desfaz o vínculo pessoa ↔ empresa (issue #3198). A policy
- * `company_people_delete` existia desde a 0448 com piso `manager` — o mesmo
- * de criar o vínculo —, faltava a rota. Apaga só a linha da tabela de junção:
+ * `company_people_delete` existia desde a 0448 com piso `manager`, e a migration
+ * 9740 o desceu para `agent`, como já era criar o vínculo (9370). Apaga só a linha da tabela de junção:
  * a pessoa e a empresa continuam cadastradas.
  */
 export async function unlinkCompanyPersonHandler(
