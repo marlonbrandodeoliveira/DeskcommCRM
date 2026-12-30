@@ -54,6 +54,10 @@ const DIR = join(process.cwd(), ".github/workflows");
 const ESCRITA_JUSTIFICADA: Record<string, string> = {
   "publish-image.yml::packages: write":
     "publica a imagem do app no GHCR — é o artefato que o self-hoster instala",
+  "sync-deskcomm-upstream.yml::contents: write":
+    "incorpora releases oficiais na main do fork por merge comum, sem forçar o push",
+  "sync-deskcomm-upstream.yml::actions: write":
+    "solicita a publicação da imagem se o push do token do workflow não iniciou o build",
   "vigia-de-colisao.yml::pull-requests: write":
     "comenta e rotula o PR cujo número de migration foi tomado depois de ele ficar verde; " +
     "é o mínimo que escreve (um comentário editado por PR + o rótulo), o workflow não roda " +
